@@ -12,8 +12,19 @@ import {
   sbInsert,
   sbSetCeIntersection,
   sbUpdateById,
+  sbUploadSignaturePng,
   sbUpsert,
 } from "@/lib/data/supabase-adapter";
+import {
+  idbGetOutbox,
+  idbLoadCachedUser,
+  idbLoadSnapshot,
+  idbRemoveOutboxItem,
+  idbSaveCachedUser,
+  idbSaveSnapshot,
+  idbUpsertOutboxItem,
+  type OfflineLoopCheckQueueItem,
+} from "@/lib/offline/idb";
 import {
   canCreateEngineering,
   canDeleteRecords,
@@ -71,6 +82,10 @@ interface EdmsContextValue {
   syncStatus: "idle" | "syncing" | "synced" | "error";
   syncError: string | null;
   isOnline: boolean;
+  offlineQueue: OfflineLoopCheckQueueItem[];
+  isSyncingOutbox: boolean;
+  syncOfflineQueueNow: () => Promise<{ synced: number; failed: number }>;
+  discardOfflineItem: (id: string) => Promise<void>;
   activeProjectId: string;
   activeProject: Project;
   activePhaseFilter: PhaseFilter;
@@ -153,6 +168,8 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
   const [authLoading, setAuthLoading] = useState<boolean>(dataMode === "supabase");
   const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
   const [rlsStrictReady, setRlsStrictReady] = useState<boolean>(true);
+  const [offlineQueue, setOfflineQueue] = useState<OfflineLoopCheckQueueItem[]>([]);
+  const [isSyncingOutbox, setIsSyncingOutbox] = useState<boolean>(false);
 
   const runRemoteSync = useCallback(
     (task: () => Promise<{ ok: boolean; error?: string }>) => {
@@ -182,12 +199,23 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     setSyncError(null);
     const { data, error } = await fetchEdmsSnapshotFromSupabase();
     if (error) {
+      // Si estamos sin red, intentar respaldar con snapshot de IndexedDB
+      const cached = await idbLoadSnapshot();
+      if (cached?.projects?.length) {
+        setDb(cached);
+        setSyncStatus("idle");
+        return;
+      }
       setSyncStatus("error");
       setSyncError(error);
       return;
     }
     if (data && data.projects && data.projects.length > 0) {
-      setDb((prev) => ({ ...prev, ...data }));
+      setDb((prev) => {
+        const next = { ...prev, ...data };
+        void idbSaveSnapshot(next);
+        return next;
+      });
       setActiveProjectId((curr) =>
         data.projects!.some((p) => p.id === curr) ? curr : data.projects![0].id
       );
@@ -197,9 +225,138 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     }
   }, [dataMode]);
 
+  const syncOfflineQueueNow = useCallback(async (): Promise<{
+    synced: number;
+    failed: number;
+  }> => {
+    if (dataMode !== "supabase") return { synced: 0, failed: 0 };
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      return { synced: 0, failed: 0 };
+    }
+    const items = await idbGetOutbox();
+    if (items.length === 0) {
+      setOfflineQueue([]);
+      return { synced: 0, failed: 0 };
+    }
+
+    setIsSyncingOutbox(true);
+    setSyncStatus("syncing");
+    setSyncError(null);
+    let synced = 0;
+    let failed = 0;
+
+    for (const item of items) {
+      try {
+        let finalSig = item.loopCheck.signature_url;
+        if (item.signatureDataUrl && item.signatureDataUrl.startsWith("data:image/png;base64,")) {
+          const up = await sbUploadSignaturePng(
+            item.projectId,
+            item.instrumentId,
+            item.signatureDataUrl
+          );
+          if (!up.ok) {
+            throw new Error(up.error || "No se pudo subir firma PNG desde cola offline.");
+          }
+          finalSig = up.storageUri ?? finalSig;
+        }
+
+        const recordToSync: LoopCheck = {
+          ...item.loopCheck,
+          signature_url: finalSig,
+        };
+
+        if (item.type === "loop_check_certify") {
+          const draftPayload = { ...recordToSync, is_certified: false, certified_at: null };
+          const upRes = await sbUpsert(
+            "loop_checks",
+            draftPayload as unknown as Record<string, unknown>,
+            "instrument_id"
+          );
+          if (!upRes.ok) throw new Error(upRes.error || "Error guardando Loop Check");
+          const rpcRes = await sbCertifyLoopCheckRpc(item.instrumentId);
+          if (!rpcRes.ok) throw new Error(rpcRes.error || "Error certificando Loop Check");
+          if (!rpcRes.usedRpc) {
+            const certRes = await sbUpsert(
+              "loop_checks",
+              recordToSync as unknown as Record<string, unknown>,
+              "instrument_id"
+            );
+            if (!certRes.ok) throw new Error(certRes.error || "Error certificando Loop Check");
+            await sbUpdateById("instruments", item.instrumentId, {
+              revision: "As-Built",
+              phase: "Comisionamiento",
+            });
+          }
+        } else {
+          const res = await sbUpsert(
+            "loop_checks",
+            recordToSync as unknown as Record<string, unknown>,
+            "instrument_id"
+          );
+          if (!res.ok) throw new Error(res.error || "Error guardando borrador Loop Check");
+        }
+
+        await sbInsert("audit_logs", {
+          id: item.auditLog.id,
+          project_id: item.auditLog.project_id,
+          table_name: item.auditLog.table_name,
+          record_id: item.auditLog.record_id,
+          record_label: item.auditLog.record_label,
+          action: item.auditLog.action,
+          changed_by: authUser?.id ?? null,
+          changed_by_name: item.auditLog.changed_by_name,
+          changed_by_role: item.auditLog.changed_by_role,
+          old_data: item.auditLog.old_data,
+          new_data: { ...(item.auditLog.new_data || {}), synced_from_offline: true },
+          created_at: item.auditLog.created_at,
+        });
+
+        await idbRemoveOutboxItem(item.id);
+        synced += 1;
+      } catch (err) {
+        failed += 1;
+        const msg = err instanceof Error ? err.message : "Error de sincronización";
+        await idbUpsertOutboxItem({
+          ...item,
+          attempts: item.attempts + 1,
+          lastError: msg,
+        });
+        setSyncError(msg);
+      }
+    }
+
+    const remaining = await idbGetOutbox();
+    setOfflineQueue(remaining);
+    setIsSyncingOutbox(false);
+
+    if (synced > 0) {
+      await refreshFromSupabase();
+    } else if (failed > 0) {
+      setSyncStatus("error");
+    } else {
+      setSyncStatus("synced");
+    }
+    return { synced, failed };
+  }, [authUser?.id, dataMode, refreshFromSupabase]);
+
+  const discardOfflineItem = useCallback(async (id: string) => {
+    await idbRemoveOutboxItem(id);
+    const remaining = await idbGetOutbox();
+    setOfflineQueue(remaining);
+  }, []);
+
+  useEffect(() => {
+    void idbGetOutbox().then(setOfflineQueue);
+  }, []);
+
   useEffect(() => {
     setIsOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      if (dataMode === "supabase") {
+        void syncOfflineQueueNow();
+      }
+    };
     const onOffline = () => setIsOnline(false);
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
@@ -207,7 +364,7 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, []);
+  }, [dataMode, syncOfflineQueueNow]);
 
   // Gestión de sesión real con Supabase Auth
   useEffect(() => {
@@ -238,7 +395,24 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
           ? user.user_metadata.full_name.trim()
           : "";
       const fullName = metaName || email.split("@")[0] || "Usuario EPC";
-      setAuthUser({ id: user.id, email, fullName });
+      const summary = { id: user.id, email, fullName };
+      setAuthUser(summary);
+      void idbSaveCachedUser(summary);
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        const cached = await idbLoadSnapshot();
+        if (mounted && cached?.projects?.length) {
+          setDb(cached);
+          setActiveProjectId((curr) =>
+            cached.projects.some((p) => p.id === curr) ? curr : cached.projects[0].id
+          );
+        }
+        if (mounted) {
+          setHydrated(true);
+          setAuthLoading(false);
+        }
+        return;
+      }
 
       const boot = await sbBootstrapMembership(fullName);
       if (mounted) {
@@ -254,9 +428,38 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    void client.auth.getSession().then(({ data }) => {
-      void handleSessionUser(data.session?.user ?? null);
-    });
+    void client.auth
+      .getSession()
+      .then(({ data }) => {
+        if (data.session?.user) {
+          void handleSessionUser(data.session.user);
+        } else if (typeof navigator !== "undefined" && !navigator.onLine) {
+          // Respaldo offline si el usuario ya inició sesión previamente en esta tablet
+          void Promise.all([idbLoadCachedUser(), idbLoadSnapshot()]).then(
+            ([cachedUser, cachedDb]) => {
+              if (!mounted) return;
+              if (cachedUser) setAuthUser(cachedUser);
+              if (cachedDb?.projects?.length) setDb(cachedDb);
+              setHydrated(true);
+              setAuthLoading(false);
+            }
+          );
+        } else {
+          void handleSessionUser(null);
+        }
+      })
+      .catch(() => {
+        if (!mounted) return;
+        void Promise.all([idbLoadCachedUser(), idbLoadSnapshot()]).then(
+          ([cachedUser, cachedDb]) => {
+            if (!mounted) return;
+            if (cachedUser) setAuthUser(cachedUser);
+            if (cachedDb?.projects?.length) setDb(cachedDb);
+            setHydrated(true);
+            setAuthLoading(false);
+          }
+        );
+      });
 
     const { data: sub } = client.auth.onAuthStateChange((_event, session) => {
       void handleSessionUser(session?.user ?? null);
@@ -287,7 +490,9 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
   }, [dataMode]);
 
   useEffect(() => {
-    if (!hydrated || dataMode === "supabase") return;
+    if (!hydrated) return;
+    void idbSaveSnapshot(db);
+    if (dataMode === "supabase") return;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
     } catch {
@@ -335,6 +540,7 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     if (client) {
       await client.auth.signOut();
     }
+    await idbSaveCachedUser(null);
     setAuthUser(null);
   }, []);
 
@@ -1182,6 +1388,36 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
         audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
       }));
 
+      const currentlyOffline = typeof navigator !== "undefined" && !navigator.onLine;
+      if (dataMode === "supabase" && currentlyOffline) {
+        const queueItem: OfflineLoopCheckQueueItem = {
+          id: `lc_${instrumentId}`,
+          createdAt: new Date().toISOString(),
+          type: certify ? "loop_check_certify" : "loop_check_save",
+          projectId: inst.project_id,
+          instrumentId,
+          instrumentTag: inst.tag,
+          loopCheck: merged,
+          signatureDataUrl:
+            merged.signature_url && merged.signature_url.startsWith("data:image/png;base64,")
+              ? merged.signature_url
+              : null,
+          auditLog: audit,
+          attempts: 0,
+          lastError: null,
+        };
+        void idbUpsertOutboxItem(queueItem).then(async () => {
+          const all = await idbGetOutbox();
+          setOfflineQueue(all);
+        });
+        return {
+          ok: true,
+          message: certify
+            ? `Sin conexión: Certificación As-Built de ${inst.tag} encolada en IndexedDB. Se sincronizará automáticamente al recuperar señal.`
+            : `Sin conexión: Borrador de ${inst.tag} guardado en Cola Offline (IndexedDB).`,
+        };
+      }
+
       runRemoteSync(async () => {
         if (certify) {
           const draftPayload = { ...merged, is_certified: false, certified_at: null };
@@ -1222,7 +1458,7 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
           : `Borrador de Loop Check guardado para ${inst.tag}.`,
       };
     },
-    [activeRole, activeUserName, buildAuditLog, db.instruments, db.loop_checks, persistAuditLog, runRemoteSync]
+    [activeRole, activeUserName, buildAuditLog, dataMode, db.instruments, db.loop_checks, persistAuditLog, runRemoteSync]
   );
 
   const addProjectMember: EdmsContextValue["addProjectMember"] = useCallback(
@@ -1297,6 +1533,10 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     syncStatus,
     syncError,
     isOnline,
+    offlineQueue,
+    isSyncingOutbox,
+    syncOfflineQueueNow,
+    discardOfflineItem,
     activeProjectId: activeProject.id,
     activeProject,
     activePhaseFilter,

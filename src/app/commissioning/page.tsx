@@ -7,9 +7,12 @@ import {
   Award,
   CheckCircle2,
   ClipboardCheck,
+  CloudOff,
   Printer,
+  RefreshCw,
   Save,
   ShieldAlert,
+  Trash2,
   Wifi,
   WifiOff,
 } from "lucide-react";
@@ -43,6 +46,10 @@ function CommissioningContent() {
     db,
     dataMode,
     isOnline,
+    offlineQueue,
+    isSyncingOutbox,
+    syncOfflineQueueNow,
+    discardOfflineItem,
     activeProject,
     activeProjectId,
     activeRole,
@@ -158,8 +165,10 @@ function CommissioningContent() {
     setSaving(true);
     try {
       let signatureToSave = parsedPayload.signature_url;
+      const currentlyOnline = typeof navigator === "undefined" ? true : navigator.onLine;
       if (
         dataMode === "supabase" &&
+        currentlyOnline &&
         signatureToSave &&
         signatureToSave.startsWith("data:image/png;base64,")
       ) {
@@ -534,8 +543,70 @@ function CommissioningContent() {
             </Card>
           </div>
 
-          {/* Right Column: Live Validation Summary & All Loops Status */}
+          {/* Right Column: Live Validation Summary, Offline Outbox & All Loops Status */}
           <div className="space-y-5">
+            {offlineQueue.length > 0 && (
+              <Card className="border-amber-300 bg-amber-50/40">
+                <CardHeader className="border-amber-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-amber-950">
+                      <CloudOff className="h-4 w-4 text-amber-700" />
+                      Cola Offline ({offlineQueue.length})
+                    </h2>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={!isOnline || isSyncingOutbox}
+                      onClick={async () => {
+                        const r = await syncOfflineQueueNow();
+                        setFeedback({
+                          ok: r.failed === 0,
+                          message:
+                            r.failed === 0
+                              ? `${r.synced} protocolo(s) sincronizados con Supabase.`
+                              : `${r.synced} sincronizado(s), ${r.failed} con error.`,
+                        });
+                      }}
+                    >
+                      <RefreshCw className={cn("h-3 w-3", isSyncingOutbox && "animate-spin")} />
+                      Sincronizar
+                    </Button>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-2 text-xs">
+                  {offlineQueue.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-white p-2.5"
+                    >
+                      <div>
+                        <div className="font-mono font-bold text-slate-900">
+                          {item.instrumentTag}{" "}
+                          <span className="font-sans text-[11px] font-normal text-amber-800">
+                            ({item.type === "loop_check_certify" ? "Certificar As-Built" : "Borrador"})
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Guardado: {formatDateTime(item.createdAt)}
+                        </div>
+                        {item.lastError && (
+                          <div className="mt-1 text-[11px] text-red-700">{item.lastError}</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void discardOfflineItem(item.id)}
+                        title="Descartar de cola offline"
+                        className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            )}
+
             <Card>
               <CardHeader>
                 <h2 className="text-sm font-semibold text-slate-900">

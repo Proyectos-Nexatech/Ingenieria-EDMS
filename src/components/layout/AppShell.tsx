@@ -8,14 +8,17 @@ import {
   Cable,
   CheckSquare,
   ClipboardList,
+  CloudOff,
   Cpu,
   Database,
+  Download,
   FileSpreadsheet,
   FolderKanban,
   LayoutDashboard,
   LogOut,
   Menu,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -24,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { AuthGate } from "@/components/auth/AuthGate";
+import { usePwa } from "@/components/pwa/PwaManager";
 import { Badge, Button, Input, Modal, Select } from "@/components/ui/primitives";
 import { type PhaseFilter, useEdms } from "@/lib/data/store";
 import { ROLE_METADATA } from "@/lib/rules/engineering";
@@ -58,6 +62,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     syncStatus,
     syncError,
     isOnline,
+    offlineQueue,
+    isSyncingOutbox,
+    syncOfflineQueueNow,
     activeProject,
     activePhaseFilter,
     activeRole,
@@ -69,6 +76,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     resetDemoData,
     refreshFromSupabase,
   } = useEdms();
+  const { canInstall, isInstalled, swRegistered, promptInstall } = usePwa();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
@@ -211,6 +219,40 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {syncError && (
             <div className="mb-2 rounded border border-red-500/40 bg-red-950/60 px-2 py-1.5 text-[10px] text-red-200">
               {syncError}
+            </div>
+          )}
+          {offlineQueue.length > 0 && (
+            <div className="mb-2 rounded border border-amber-500/40 bg-amber-950/60 p-2 text-[10px] text-amber-200">
+              <div className="flex items-center justify-between font-semibold">
+                <span className="inline-flex items-center gap-1">
+                  <CloudOff className="h-3 w-3" /> {offlineQueue.length} en Cola Offline
+                </span>
+              </div>
+              {isOnline && (
+                <button
+                  type="button"
+                  disabled={isSyncingOutbox}
+                  onClick={() => void syncOfflineQueueNow()}
+                  className="mt-1.5 flex w-full items-center justify-center gap-1 rounded bg-amber-500 px-2 py-1 text-[10px] font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={cn("h-3 w-3", isSyncingOutbox && "animate-spin")} />
+                  {isSyncingOutbox ? "Sincronizando..." : "Sincronizar ahora"}
+                </button>
+              )}
+            </div>
+          )}
+          {canInstall && (
+            <button
+              type="button"
+              onClick={() => void promptInstall()}
+              className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-500 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" /> Instalar App (PWA)
+            </button>
+          )}
+          {swRegistered && !canInstall && (
+            <div className="mb-2 text-center text-[10px] text-slate-400">
+              {isInstalled ? "App PWA instalada · Modo campo activo" : "Modo Offline PWA listo"}
             </div>
           )}
           {dataMode === "supabase" ? (
@@ -388,6 +430,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 supabase/003_strict_auth_rls.sql
               </code>{" "}
               en tu SQL Editor para activar las políticas RLS estrictas por usuario y la vinculación automática de roles.
+            </div>
+          )}
+
+          {(!isOnline || offlineQueue.length > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-950 sm:px-6">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                {isOnline ? <RefreshCw className="h-3.5 w-3.5 text-amber-700" /> : <WifiOff className="h-3.5 w-3.5 text-amber-700" />}
+                {!isOnline
+                  ? "Modo Offline de Campo activo (IndexedDB): puedes ejecutar Loop Checks y firmar sin conexión."
+                  : `Tienes ${offlineQueue.length} protocolo(s) de campo listos para sincronizar con Supabase.`}
+              </span>
+              {isOnline && offlineQueue.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={isSyncingOutbox}
+                  onClick={() => void syncOfflineQueueNow()}
+                >
+                  <RefreshCw className={cn("h-3 w-3", isSyncingOutbox && "animate-spin")} />
+                  {isSyncingOutbox ? "Sincronizando..." : `Sincronizar (${offlineQueue.length})`}
+                </Button>
+              )}
             </div>
           )}
 
