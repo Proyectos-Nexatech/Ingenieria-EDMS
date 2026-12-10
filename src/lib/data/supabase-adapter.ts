@@ -85,6 +85,7 @@ export async function fetchEdmsSnapshotFromSupabase(): Promise<{
     project_members,
     mdr_documents,
     mdr_document_revisions,
+    mdr_comments,
     instruments,
     instrument_datasheets,
     junction_boxes,
@@ -100,6 +101,7 @@ export async function fetchEdmsSnapshotFromSupabase(): Promise<{
     client.from("project_members").select("*").order("created_at", { ascending: true }),
     client.from("mdr_documents").select("*").order("doc_code", { ascending: true }),
     client.from("mdr_document_revisions").select("*").order("created_at", { ascending: false }),
+    client.from("mdr_comments").select("*").order("comment_no", { ascending: true }),
     client.from("instruments").select("*").order("tag", { ascending: true }),
     client.from("instrument_datasheets").select("*"),
     client.from("junction_boxes").select("*").order("jb_tag", { ascending: true }),
@@ -122,6 +124,7 @@ export async function fetchEdmsSnapshotFromSupabase(): Promise<{
       project_members: project_members.data ?? [],
       mdr_documents: mdr_documents.data ?? [],
       mdr_document_revisions: mdr_document_revisions.data ?? [],
+      mdr_comments: mdr_comments.error ? [] : (mdr_comments.data ?? []),
       instruments: instruments.data ?? [],
       instrument_datasheets: instrument_datasheets.data ?? [],
       junction_boxes: junction_boxes.data ?? [],
@@ -143,6 +146,17 @@ export async function sbInsert(
   const client = getSupabaseClient();
   if (!client) return { ok: true };
   const { error } = await client.from(table).insert(row);
+  if (error) return { ok: false, error: `[${table}] ${error.message}` };
+  return { ok: true };
+}
+
+export async function sbInsertBatch(
+  table: string,
+  rows: Record<string, unknown>[]
+): Promise<SupabaseSyncResult> {
+  const client = getSupabaseClient();
+  if (!client || rows.length === 0) return { ok: true };
+  const { error } = await client.from(table).insert(rows);
   if (error) return { ok: false, error: `[${table}] ${error.message}` };
   return { ok: true };
 }

@@ -13,7 +13,9 @@ import {
   Plus,
   Search,
   Trash2,
+  Upload,
 } from "lucide-react";
+import { BulkImportModal } from "@/components/import/BulkImportModal";
 import {
   Button,
   Card,
@@ -28,6 +30,11 @@ import {
 } from "@/components/ui/primitives";
 import { useEdms } from "@/lib/data/store";
 import { exportInstrumentsToExcel, exportPlcTagTable } from "@/lib/export/exporters";
+import {
+  downloadInstrumentTemplate,
+  parseInstrumentImportFile,
+  type InstrumentImportItem,
+} from "@/lib/import/importers";
 import {
   canCreateEngineering,
   canDeleteRecords,
@@ -88,6 +95,7 @@ export default function InstrumentsPage() {
     activePhaseFilter,
     activeRole,
     createInstrument,
+    bulkImportInstruments,
     updateInstrument,
     promoteInstrument,
     deleteInstrument,
@@ -99,6 +107,7 @@ export default function InstrumentsPage() {
   const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [editing, setEditing] = useState<Instrument | null>(null);
   const [form, setForm] = useState<InstFormState>(EMPTY_INST);
 
@@ -129,6 +138,16 @@ export default function InstrumentsPage() {
   const datasheetSet = useMemo(
     () => new Set(db.instrument_datasheets.map((d) => d.instrument_id)),
     [db.instrument_datasheets]
+  );
+
+  const existingProjectTags = useMemo(
+    () =>
+      new Set(
+        db.instruments
+          .filter((i) => i.project_id === activeProjectId)
+          .map((i) => i.tag.toUpperCase())
+      ),
+    [db.instruments, activeProjectId]
   );
 
   const openCreate = () => {
@@ -215,9 +234,14 @@ export default function InstrumentsPage() {
             <Download className="h-4 w-4" /> Tabla PLC (TIA Portal)
           </Button>
           {canCreateEngineering(activeRole) && (
-            <Button onClick={openCreate}>
-              <Plus className="h-4 w-4" /> Nuevo Tag
-            </Button>
+            <>
+              <Button variant="outline" onClick={() => setImportOpen(true)}>
+                <Upload className="h-4 w-4" /> Importar Excel/CSV
+              </Button>
+              <Button onClick={openCreate}>
+                <Plus className="h-4 w-4" /> Nuevo Tag
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -586,6 +610,18 @@ export default function InstrumentsPage() {
           </div>
         </form>
       </Modal>
+
+      {/* Importador Masivo de Tags ISA-5.1 */}
+      <BulkImportModal<InstrumentImportItem>
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Carga Masiva de Instrumentos (ISA-5.1)"
+        description="Importa decenas o cientos de Tags desde Excel (.xlsx) o CSV con detección de duplicados y validación de sistemas."
+        templateLabel="Descargar Plantilla Tags (.xlsx)"
+        onDownloadTemplate={downloadInstrumentTemplate}
+        onParseFile={(file) => parseInstrumentImportFile(file, existingProjectTags)}
+        onConfirmImport={(items) => setFeedback(bulkImportInstruments(items))}
+      />
     </div>
   );
 }

@@ -18,6 +18,11 @@ export type DocStatus =
   | "Aprobado con Comentarios"
   | "Aprobado AFC"
   | "As-Built";
+export type CrsSeverity = "Crítico" | "Mayor" | "Menor" | "Informativo";
+export type CrsStatus = "Abierto" | "Respondido" | "Cerrado" | "Rechazado";
+
+export const CRS_SEVERITIES: CrsSeverity[] = ["Crítico", "Mayor", "Menor", "Informativo"];
+export const CRS_STATUSES: CrsStatus[] = ["Abierto", "Respondido", "Cerrado", "Rechazado"];
 
 export const EPC_PHASES: EpcPhase[] = ["Conceptual", "Básica", "Detalle", "Comisionamiento"];
 export const DOC_REVISIONS: DocRevision[] = ["Rev. A", "Rev. B IFA", "Rev. 0 AFC", "As-Built"];
@@ -236,11 +241,33 @@ export interface AuditLog {
   created_at: string;
 }
 
+export interface MdrComment {
+  id: string;
+  document_id: string;
+  project_id: string;
+  revision: DocRevision;
+  comment_no: number;
+  section_ref: string;
+  severity: CrsSeverity;
+  comment_text: string;
+  author_name: string;
+  author_role: ProjectRole;
+  contractor_response: string;
+  responded_by_name?: string | null;
+  responded_at?: string | null;
+  status: CrsStatus;
+  closed_by_name?: string | null;
+  closed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface EdmsDatabase {
   projects: Project[];
   project_members: ProjectMember[];
   mdr_documents: MdrDocument[];
   mdr_document_revisions: MdrDocumentRevision[];
+  mdr_comments: MdrComment[];
   instruments: Instrument[];
   instrument_datasheets: InstrumentDatasheet[];
   junction_boxes: JunctionBox[];

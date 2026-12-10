@@ -10,11 +10,13 @@ import {
   sbCertifyLoopCheckRpc,
   sbDeleteById,
   sbInsert,
+  sbInsertBatch,
   sbSetCeIntersection,
   sbUpdateById,
   sbUploadSignaturePng,
   sbUpsert,
 } from "@/lib/data/supabase-adapter";
+import type { InstrumentImportItem, MdrImportItem } from "@/lib/import/importers";
 import {
   idbGetOutbox,
   idbLoadCachedUser,
@@ -42,6 +44,8 @@ import type {
   CeAction,
   CeCause,
   CeEffect,
+  CrsSeverity,
+  CrsStatus,
   DocRevision,
   EdmsDatabase,
   EpcPhase,
@@ -50,6 +54,7 @@ import type {
   JunctionBox,
   LoopCheck,
   LoopWiring,
+  MdrComment,
   MdrDocument,
   MdrDocumentRevision,
   Project,
@@ -102,18 +107,26 @@ interface EdmsContextValue {
   createProject: (input: Pick<Project, "code" | "name" | "client" | "active_phase">) => ActionResult;
   updateProjectPhase: (projectId: string, phase: EpcPhase) => ActionResult;
 
-  // MDR
+  // MDR & CRS
   createMdrDocument: (
     input: Omit<MdrDocument, "id" | "project_id" | "created_at" | "updated_at">
   ) => ActionResult;
+  bulkImportMdrDocuments: (items: MdrImportItem[]) => ActionResult;
   updateMdrDocument: (id: string, patch: Partial<MdrDocument>, changeSummary?: string) => ActionResult;
   promoteMdrDocument: (id: string, nextRevision: DocRevision, summary?: string) => ActionResult;
   deleteMdrDocument: (id: string) => ActionResult;
+  addMdrComment: (
+    documentId: string,
+    input: { section_ref: string; severity: CrsSeverity; comment_text: string }
+  ) => ActionResult;
+  respondMdrComment: (commentId: string, contractorResponse: string) => ActionResult;
+  setMdrCommentStatus: (commentId: string, status: CrsStatus) => ActionResult;
 
   // Instruments & Datasheets
   createInstrument: (
     input: Omit<Instrument, "id" | "project_id" | "created_at" | "updated_at">
   ) => ActionResult;
+  bulkImportInstruments: (items: InstrumentImportItem[]) => ActionResult;
   updateInstrument: (id: string, patch: Partial<Instrument>) => ActionResult;
   promoteInstrument: (id: string, nextRevision: DocRevision) => ActionResult;
   deleteInstrument: (id: string) => ActionResult;
@@ -793,6 +806,20 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
       if (nextRevision === "Rev. B IFA" && !canCreateEngineering(activeRole)) {
         return { ok: false, message: "Sin permisos para emitir a Rev. B IFA." };
       }
+      if (nextRevision === "Rev. 0 AFC") {
+        const openCriticalOrMajor = (db.mdr_comments ?? []).filter(
+          (c) =>
+            c.document_id === id &&
+            (c.severity === "Crítico" || c.severity === "Mayor") &&
+            (c.status === "Abierto" || c.status === "Respondido")
+        );
+        if (openCriticalOrMajor.length > 0) {
+          return {
+            ok: false,
+            message: `Bloqueo QA/QC (CRS): Cierra los ${openCriticalOrMajor.length} comentario(s) Crítico/Mayor pendientes en la Hoja CRS de ${existing.doc_code} antes de aprobar Rev. 0 AFC.`,
+          };
+        }
+      }
 
       const now = new Date().toISOString();
       const nextStatus = getDefaultStatusForRevision(nextRevision);
@@ -844,7 +871,235 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
       persistAuditLog(audit);
       return { ok: true, message: `${existing.doc_code} promovido a ${nextRevision}.` };
     },
-    [activeRole, activeUserName, buildAuditLog, db.mdr_documents, persistAuditLog, runRemoteSync]
+    [activeRole, activeUserName, buildAuditLog, db.mdr_comments, db.mdr_documents, persistAuditLog, runRemoteSync]
+  );
+
+  const bulkImportMdrDocuments: EdmsContextValue["bulkImportMdrDocuments"] = useCallback(
+    (items) => {
+      if (!canCreateEngineering(activeRole)) {
+        return { ok: false, message: `El rol "${activeRole}" no tiene permisos para importar entregables.` };
+      }
+      if (items.length === 0) {
+        return { ok: false, message: "No hay registros válidos para importar." };
+      }
+      const existingCodes = new Set(
+        db.mdr_documents
+          .filter((d) => d.project_id === activeProjectId)
+          .map((d) => d.doc_code.toUpperCase())
+      );
+      const now = new Date().toISOString();
+      const newDocs: MdrDocument[] = [];
+      const newRevs: MdrDocumentRevision[] = [];
+
+      for (const item of items) {
+        const code = item.doc_code.trim().toUpperCase();
+        if (existingCodes.has(code)) continue;
+        existingCodes.add(code);
+        const safeRev: DocRevision =
+          activeRole === "engineer" &&
+          (item.revision === "Rev. 0 AFC" || item.revision === "As-Built")
+            ? "Rev. A"
+            : item.revision;
+        const doc: MdrDocument = {
+          id: generateId(),
+          project_id: activeProjectId,
+          doc_code: code,
+          title: item.title,
+          discipline: item.discipline,
+          phase: item.phase,
+          revision: safeRev,
+          status: item.status,
+          responsible_name: item.responsible_name || activeUserName,
+          planned_date: item.planned_date,
+          weight_pct: item.weight_pct,
+          file_name: null,
+          file_url: null,
+          notes: item.notes,
+          created_at: now,
+          updated_at: now,
+        };
+        newDocs.push(doc);
+        newRevs.push({
+          id: generateId(),
+          document_id: doc.id,
+          revision: safeRev,
+          status: doc.status,
+          file_name: `${doc.doc_code}_${safeRev.replace(/\s+/g, "")}.pdf`,
+          file_url: null,
+          change_summary: "Carga masiva desde Excel/CSV.",
+          issued_by_name: activeUserName,
+          created_at: now,
+        });
+      }
+
+      if (newDocs.length === 0) {
+        return { ok: false, message: "Todos los documentos del archivo ya existían en el MDR." };
+      }
+
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "mdr_documents",
+        record_id: activeProjectId,
+        record_label: `IMPORT-MDR (${newDocs.length})`,
+        action: "INSERT",
+        old_data: null,
+        new_data: { imported_count: newDocs.length, codes: newDocs.slice(0, 10).map((d) => d.doc_code) },
+      });
+
+      setDb((prev) => ({
+        ...prev,
+        mdr_documents: [...newDocs, ...prev.mdr_documents],
+        mdr_document_revisions: [...newRevs, ...prev.mdr_document_revisions],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+
+      runRemoteSync(async () => {
+        const res = await sbInsertBatch(
+          "mdr_documents",
+          newDocs as unknown as Record<string, unknown>[]
+        );
+        if (res.ok) {
+          await sbInsertBatch(
+            "mdr_document_revisions",
+            newRevs as unknown as Record<string, unknown>[]
+          );
+        }
+        return res;
+      });
+      persistAuditLog(audit);
+
+      return { ok: true, message: `${newDocs.length} entregable(s) importados correctamente al MDR.` };
+    },
+    [activeProjectId, activeRole, activeUserName, buildAuditLog, db.mdr_documents, persistAuditLog, runRemoteSync]
+  );
+
+  const addMdrComment: EdmsContextValue["addMdrComment"] = useCallback(
+    (documentId, input) => {
+      if (activeRole === "viewer") {
+        return { ok: false, message: "El rol Lector no puede emitir comentarios CRS." };
+      }
+      const doc = db.mdr_documents.find((d) => d.id === documentId);
+      if (!doc) return { ok: false, message: "Documento no encontrado." };
+      const existingForDoc = (db.mdr_comments ?? []).filter((c) => c.document_id === documentId);
+      const nextNo =
+        existingForDoc.length === 0
+          ? 1
+          : Math.max(...existingForDoc.map((c) => c.comment_no)) + 1;
+      const now = new Date().toISOString();
+      const comment: MdrComment = {
+        id: generateId(),
+        document_id: documentId,
+        project_id: doc.project_id,
+        revision: doc.revision,
+        comment_no: nextNo,
+        section_ref: input.section_ref.trim(),
+        severity: input.severity,
+        comment_text: input.comment_text.trim(),
+        author_name: activeUserName,
+        author_role: activeRole,
+        contractor_response: "",
+        responded_by_name: null,
+        responded_at: null,
+        status: "Abierto",
+        closed_by_name: null,
+        closed_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: doc.project_id,
+        table_name: "mdr_comments",
+        record_id: comment.id,
+        record_label: `CRS #${nextNo} (${doc.doc_code})`,
+        action: "INSERT",
+        old_data: null,
+        new_data: { severity: comment.severity, section_ref: comment.section_ref, status: comment.status },
+      });
+      setDb((prev) => ({
+        ...prev,
+        mdr_comments: [...(prev.mdr_comments ?? []), comment],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbInsert("mdr_comments", comment as unknown as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `Comentario CRS #${nextNo} registrado en ${doc.doc_code}.` };
+    },
+    [activeRole, activeUserName, buildAuditLog, db.mdr_comments, db.mdr_documents, persistAuditLog, runRemoteSync]
+  );
+
+  const respondMdrComment: EdmsContextValue["respondMdrComment"] = useCallback(
+    (commentId, contractorResponse) => {
+      if (!canCreateEngineering(activeRole)) {
+        return { ok: false, message: "Sin permisos para responder comentarios CRS." };
+      }
+      const existing = (db.mdr_comments ?? []).find((c) => c.id === commentId);
+      if (!existing) return { ok: false, message: "Comentario CRS no encontrado." };
+      const now = new Date().toISOString();
+      const patch = {
+        contractor_response: contractorResponse.trim(),
+        responded_by_name: activeUserName,
+        responded_at: now,
+        status: "Respondido" as CrsStatus,
+        updated_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "mdr_comments",
+        record_id: commentId,
+        record_label: `CRS #${existing.comment_no}`,
+        action: "UPDATE",
+        old_data: { status: existing.status, contractor_response: existing.contractor_response },
+        new_data: { status: patch.status, contractor_response: patch.contractor_response },
+      });
+      setDb((prev) => ({
+        ...prev,
+        mdr_comments: (prev.mdr_comments ?? []).map((c) =>
+          c.id === commentId ? { ...c, ...patch } : c
+        ),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbUpdateById("mdr_comments", commentId, patch));
+      persistAuditLog(audit);
+      return { ok: true, message: `Respuesta guardada en CRS #${existing.comment_no}.` };
+    },
+    [activeRole, activeUserName, buildAuditLog, db.mdr_comments, persistAuditLog, runRemoteSync]
+  );
+
+  const setMdrCommentStatus: EdmsContextValue["setMdrCommentStatus"] = useCallback(
+    (commentId, status) => {
+      if (!canPromoteToAfc(activeRole)) {
+        return { ok: false, message: "Solo Aprobador o Admin pueden cerrar o reabrir comentarios CRS." };
+      }
+      const existing = (db.mdr_comments ?? []).find((c) => c.id === commentId);
+      if (!existing) return { ok: false, message: "Comentario CRS no encontrado." };
+      const now = new Date().toISOString();
+      const patch = {
+        status,
+        closed_by_name: status === "Cerrado" ? activeUserName : null,
+        closed_at: status === "Cerrado" ? now : null,
+        updated_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "mdr_comments",
+        record_id: commentId,
+        record_label: `CRS #${existing.comment_no}`,
+        action: "UPDATE",
+        old_data: { status: existing.status },
+        new_data: { status },
+      });
+      setDb((prev) => ({
+        ...prev,
+        mdr_comments: (prev.mdr_comments ?? []).map((c) =>
+          c.id === commentId ? { ...c, ...patch } : c
+        ),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbUpdateById("mdr_comments", commentId, patch));
+      persistAuditLog(audit);
+      return { ok: true, message: `CRS #${existing.comment_no} actualizado a "${status}".` };
+    },
+    [activeRole, activeUserName, buildAuditLog, db.mdr_comments, persistAuditLog, runRemoteSync]
   );
 
   const deleteMdrDocument: EdmsContextValue["deleteMdrDocument"] = useCallback(
@@ -915,6 +1170,87 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
       runRemoteSync(() => sbInsert("instruments", inst as unknown as Record<string, unknown>));
       persistAuditLog(audit);
       return { ok: true, message: `Instrumento ${inst.tag} creado en Instrument Index.` };
+    },
+    [activeProjectId, activeRole, buildAuditLog, db.instruments, persistAuditLog, runRemoteSync]
+  );
+
+  const bulkImportInstruments: EdmsContextValue["bulkImportInstruments"] = useCallback(
+    (items) => {
+      if (!canCreateEngineering(activeRole)) {
+        return { ok: false, message: `El rol "${activeRole}" no puede importar Tags.` };
+      }
+      if (items.length === 0) {
+        return { ok: false, message: "No hay Tags válidos para importar." };
+      }
+      const existingTags = new Set(
+        db.instruments
+          .filter((i) => i.project_id === activeProjectId)
+          .map((i) => i.tag.toUpperCase())
+      );
+      const now = new Date().toISOString();
+      const newInstruments: Instrument[] = [];
+
+      for (const item of items) {
+        const cleanTag = item.tag.trim().toUpperCase();
+        if (existingTags.has(cleanTag)) continue;
+        existingTags.add(cleanTag);
+        const safeRev: DocRevision =
+          activeRole === "engineer" ? "Rev. A" : item.revision;
+        newInstruments.push({
+          id: generateId(),
+          project_id: activeProjectId,
+          tag: cleanTag,
+          service: item.service,
+          instrument_type: item.instrument_type,
+          pid_ref: item.pid_ref,
+          line_or_equipment: item.line_or_equipment,
+          system: item.system,
+          sil_level: item.sil_level,
+          hazardous_area: item.hazardous_area,
+          calibrated_range: item.calibrated_range,
+          lrv: item.lrv,
+          urv: item.urv,
+          eng_unit: item.eng_unit,
+          signal_protocol: item.signal_protocol,
+          revision: safeRev,
+          phase: item.phase,
+          created_at: now,
+          updated_at: now,
+        });
+      }
+
+      if (newInstruments.length === 0) {
+        return { ok: false, message: "Todos los Tags del archivo ya existían en este proyecto." };
+      }
+
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "instruments",
+        record_id: activeProjectId,
+        record_label: `IMPORT-TAGS (${newInstruments.length})`,
+        action: "INSERT",
+        old_data: null,
+        new_data: {
+          imported_count: newInstruments.length,
+          tags: newInstruments.slice(0, 12).map((i) => i.tag),
+        },
+      });
+
+      setDb((prev) => ({
+        ...prev,
+        instruments: [...newInstruments, ...prev.instruments],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+
+      runRemoteSync(() =>
+        sbInsertBatch("instruments", newInstruments as unknown as Record<string, unknown>[])
+      );
+      persistAuditLog(audit);
+
+      return {
+        ok: true,
+        message: `${newInstruments.length} Tag(s) importados al Instrument Index ISA-5.1.`,
+      };
     },
     [activeProjectId, activeRole, buildAuditLog, db.instruments, persistAuditLog, runRemoteSync]
   );
@@ -1551,10 +1887,15 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     createProject,
     updateProjectPhase,
     createMdrDocument,
+    bulkImportMdrDocuments,
     updateMdrDocument,
     promoteMdrDocument,
     deleteMdrDocument,
+    addMdrComment,
+    respondMdrComment,
+    setMdrCommentStatus,
     createInstrument,
+    bulkImportInstruments,
     updateInstrument,
     promoteInstrument,
     deleteInstrument,

@@ -10,12 +10,16 @@ import {
   History,
   Loader2,
   Lock,
+  MessageSquareText,
   Paperclip,
   Pencil,
   Plus,
   Search,
   Trash2,
+  Upload,
 } from "lucide-react";
+import { BulkImportModal } from "@/components/import/BulkImportModal";
+import { CrsModal } from "@/components/mdr/CrsModal";
 import {
   Button,
   Card,
@@ -37,6 +41,11 @@ import {
   sbUploadMdrFile,
 } from "@/lib/data/supabase-adapter";
 import { exportMdrToExcel } from "@/lib/export/exporters";
+import {
+  downloadMdrTemplate,
+  parseMdrImportFile,
+  type MdrImportItem,
+} from "@/lib/import/importers";
 import {
   canCreateEngineering,
   canDeleteRecords,
@@ -99,6 +108,7 @@ export default function MdrPage() {
     activeRole,
     activeUserName,
     createMdrDocument,
+    bulkImportMdrDocuments,
     updateMdrDocument,
     promoteMdrDocument,
     deleteMdrDocument,
@@ -110,6 +120,8 @@ export default function MdrPage() {
   const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [crsDoc, setCrsDoc] = useState<MdrDocument | null>(null);
   const [editingDoc, setEditingDoc] = useState<MdrDocument | null>(null);
   const [form, setForm] = useState<MdrFormState>(EMPTY_FORM);
   const [uploadingFile, setUploadingFile] = useState(false);
@@ -139,6 +151,27 @@ export default function MdrPage() {
     if (!historyDoc) return [];
     return db.mdr_document_revisions.filter((r) => r.document_id === historyDoc.id);
   }, [db.mdr_document_revisions, historyDoc]);
+
+  const existingProjectCodes = useMemo(
+    () =>
+      new Set(
+        db.mdr_documents
+          .filter((d) => d.project_id === activeProjectId)
+          .map((d) => d.doc_code.toUpperCase())
+      ),
+    [db.mdr_documents, activeProjectId]
+  );
+
+  const openCrsByDoc = useMemo(() => {
+    const map = new Map<string, { open: number; total: number }>();
+    for (const c of db.mdr_comments ?? []) {
+      const entry = map.get(c.document_id) ?? { open: 0, total: 0 };
+      entry.total += 1;
+      if (c.status === "Abierto" || c.status === "Respondido") entry.open += 1;
+      map.set(c.document_id, entry);
+    }
+    return map;
+  }, [db.mdr_comments]);
 
   const openCreate = () => {
     setEditingDoc(null);
@@ -278,9 +311,14 @@ export default function MdrPage() {
             <Download className="h-4 w-4" /> Exportar Excel
           </Button>
           {canCreateEngineering(activeRole) && (
-            <Button onClick={openCreate}>
-              <Plus className="h-4 w-4" /> Nuevo Entregable
-            </Button>
+            <>
+              <Button variant="outline" onClick={() => setImportOpen(true)}>
+                <Upload className="h-4 w-4" /> Importar Excel/CSV
+              </Button>
+              <Button onClick={openCreate}>
+                <Plus className="h-4 w-4" /> Nuevo Entregable
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -420,6 +458,22 @@ export default function MdrPage() {
                           )}
                           <Button
                             size="sm"
+                            variant={openCrsByDoc.get(doc.id)?.open ? "outline" : "ghost"}
+                            onClick={() => setCrsDoc(doc)}
+                            title="Hoja de Comentarios (CRS / Squad Check)"
+                            className={
+                              openCrsByDoc.get(doc.id)?.open
+                                ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                                : undefined
+                            }
+                          >
+                            <MessageSquareText className="h-3.5 w-3.5" />
+                            {openCrsByDoc.get(doc.id)?.open
+                              ? `${openCrsByDoc.get(doc.id)?.open}`
+                              : "CRS"}
+                          </Button>
+                          <Button
+                            size="sm"
                             variant="ghost"
                             onClick={() => setHistoryDoc(doc)}
                             title="Historial de revisiones"
@@ -501,6 +555,10 @@ export default function MdrPage() {
                       <ArrowUpRight className="h-3.5 w-3.5" /> Promover a {nextRev}
                     </Button>
                   )}
+                  <Button size="sm" variant="outline" onClick={() => setCrsDoc(doc)}>
+                    <MessageSquareText className="h-3.5 w-3.5" /> CRS
+                    {openCrsByDoc.get(doc.id)?.open ? ` (${openCrsByDoc.get(doc.id)?.open})` : ""}
+                  </Button>
                   <Button size="sm" variant="ghost" onClick={() => setHistoryDoc(doc)}>
                     <History className="h-3.5 w-3.5" /> Revisiones
                   </Button>
@@ -747,6 +805,23 @@ export default function MdrPage() {
           )}
         </div>
       </Modal>
+
+      {/* Hoja de Comentarios CRS */}
+      <CrsModal doc={crsDoc} onClose={() => setCrsDoc(null)} />
+
+      {/* Importador Masivo MDR */}
+      <BulkImportModal<MdrImportItem>
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Carga Masiva de Entregables (MDR)"
+        description="Importa múltiples entregables multi-disciplina desde Excel (.xlsx) o CSV con validación previa."
+        templateLabel="Descargar Plantilla MDR (.xlsx)"
+        onDownloadTemplate={downloadMdrTemplate}
+        onParseFile={(file) =>
+          parseMdrImportFile(file, existingProjectCodes, activeUserName)
+        }
+        onConfirmImport={(items) => setFeedback(bulkImportMdrDocuments(items))}
+      />
     </div>
   );
 }

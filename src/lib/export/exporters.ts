@@ -6,6 +6,7 @@ import type {
   CeIntersection,
   Instrument,
   LoopWiring,
+  MdrComment,
   MdrDocument,
 } from "@/lib/types/edms";
 
@@ -144,6 +145,31 @@ export function exportCauseEffectToExcel(
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "Matriz_Causa_Efecto");
   XLSX.writeFile(wb, `${projectCode}_Matriz_Causa_Efecto_SIS.xlsx`);
+}
+
+export function exportCrsToExcel(
+  doc: MdrDocument,
+  comments: MdrComment[],
+  projectCode: string
+) {
+  const rows = comments.map((c) => ({
+    "#": c.comment_no,
+    "Código Documento": doc.doc_code,
+    Revisión: c.revision,
+    "Sección / Referencia": c.section_ref || "General",
+    Severidad: c.severity,
+    "Comentario / Observación": c.comment_text,
+    "Emitido Por": c.author_name,
+    "Respuesta Contratista": c.contractor_response || "Pendiente",
+    "Respondido Por": c.responded_by_name || "—",
+    Estado: c.status,
+    "Cerrado Por": c.closed_by_name || "—",
+  }));
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "CRS_Comentarios");
+  XLSX.writeFile(wb, `${projectCode}_CRS_${doc.doc_code}.xlsx`);
 }
 
 export function downloadSvgElement(svgElement: SVGSVGElement | null, filename: string) {
