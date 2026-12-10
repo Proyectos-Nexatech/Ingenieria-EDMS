@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Cpu,
+  FileCheck2,
   FileSpreadsheet,
   ShieldCheck,
   TrendingUp,
@@ -212,6 +213,12 @@ export default function DashboardPage() {
             className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <FileSpreadsheet className="h-4 w-4 text-blue-700" /> Abrir MDR
+          </Link>
+          <Link
+            href="/dossier"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <FileCheck2 className="h-4 w-4 text-emerald-700" /> Dossier PDF
           </Link>
           <Link
             href="/commissioning"

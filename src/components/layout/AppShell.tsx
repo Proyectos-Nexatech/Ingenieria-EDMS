@@ -12,6 +12,7 @@ import {
   Cpu,
   Database,
   Download,
+  FileCheck2,
   FileSpreadsheet,
   FolderKanban,
   LayoutDashboard,
@@ -41,6 +42,7 @@ const NAV_ITEMS = [
   { href: "/loops", label: "Cableado & Lazos", shortLabel: "Lazos", icon: Cable },
   { href: "/cause-effect", label: "Matriz Causa-Efecto", shortLabel: "C&E", icon: ShieldAlert },
   { href: "/commissioning", label: "Loop Check (Campo)", shortLabel: "Campo", icon: CheckSquare },
+  { href: "/dossier", label: "Dossier PDF Corporativo", shortLabel: "Dossier", icon: FileCheck2 },
   { href: "/audit", label: "Auditoría & RBAC", shortLabel: "Audit", icon: ClipboardList },
 ];
 

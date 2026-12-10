@@ -21,11 +21,27 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+@page {
+  size: A4 portrait;
+  margin: 12mm;
+}
+
 @media print {
   .no-print {
     display: none !important;
   }
+  html,
   body {
     background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .dossier-page-break {
+    page-break-before: always;
+    break-before: page;
+  }
+  .dossier-avoid-break {
+    page-break-inside: avoid;
+    break-inside: avoid;
   }
 }
