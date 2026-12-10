@@ -1,0 +1,1340 @@
+"use client";
+
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { SEED_DATABASE } from "@/lib/data/seed-v101";
+import {
+  fetchEdmsSnapshotFromSupabase,
+  getSupabaseClient,
+  isSupabaseModeEnabled,
+  sbBootstrapMembership,
+  sbCertifyLoopCheckRpc,
+  sbDeleteById,
+  sbInsert,
+  sbSetCeIntersection,
+  sbUpdateById,
+  sbUpsert,
+} from "@/lib/data/supabase-adapter";
+import {
+  canCreateEngineering,
+  canDeleteRecords,
+  canEditCauseEffect,
+  canEditRevision,
+  canExecuteLoopCheck,
+  canPromoteToAfc,
+  evaluateLoopCheck,
+  getDefaultStatusForRevision,
+  validateBpcsSisSegregation,
+} from "@/lib/rules/engineering";
+import type {
+  AuditLog,
+  Cable,
+  CeAction,
+  CeCause,
+  CeEffect,
+  DocRevision,
+  EdmsDatabase,
+  EpcPhase,
+  Instrument,
+  InstrumentDatasheet,
+  JunctionBox,
+  LoopCheck,
+  LoopWiring,
+  MdrDocument,
+  MdrDocumentRevision,
+  Project,
+  ProjectMember,
+  ProjectRole,
+} from "@/lib/types/edms";
+import { generateId } from "@/lib/utils";
+
+const STORAGE_KEY = "spi_core_edms_db_v1";
+
+export type PhaseFilter = EpcPhase | "Todas";
+
+export interface ActionResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface AuthUserSummary {
+  id: string;
+  email: string;
+  fullName: string;
+}
+
+interface EdmsContextValue {
+  db: EdmsDatabase;
+  dataMode: "local" | "supabase";
+  authLoading: boolean;
+  authUser: AuthUserSummary | null;
+  rlsStrictReady: boolean;
+  syncStatus: "idle" | "syncing" | "synced" | "error";
+  syncError: string | null;
+  isOnline: boolean;
+  activeProjectId: string;
+  activeProject: Project;
+  activePhaseFilter: PhaseFilter;
+  activeRole: ProjectRole;
+  activeUserName: string;
+  setActiveProjectId: (id: string) => void;
+  setActivePhaseFilter: (phase: PhaseFilter) => void;
+  setActiveRole: (role: ProjectRole) => void;
+  signOut: () => Promise<void>;
+  resetDemoData: () => void;
+  refreshFromSupabase: () => Promise<void>;
+
+  // Projects
+  createProject: (input: Pick<Project, "code" | "name" | "client" | "active_phase">) => ActionResult;
+  updateProjectPhase: (projectId: string, phase: EpcPhase) => ActionResult;
+
+  // MDR
+  createMdrDocument: (
+    input: Omit<MdrDocument, "id" | "project_id" | "created_at" | "updated_at">
+  ) => ActionResult;
+  updateMdrDocument: (id: string, patch: Partial<MdrDocument>, changeSummary?: string) => ActionResult;
+  promoteMdrDocument: (id: string, nextRevision: DocRevision, summary?: string) => ActionResult;
+  deleteMdrDocument: (id: string) => ActionResult;
+
+  // Instruments & Datasheets
+  createInstrument: (
+    input: Omit<Instrument, "id" | "project_id" | "created_at" | "updated_at">
+  ) => ActionResult;
+  updateInstrument: (id: string, patch: Partial<Instrument>) => ActionResult;
+  promoteInstrument: (id: string, nextRevision: DocRevision) => ActionResult;
+  deleteInstrument: (id: string) => ActionResult;
+  saveDatasheet: (instrumentId: string, data: Omit<InstrumentDatasheet, "id" | "instrument_id" | "updated_at">) => ActionResult;
+
+  // Cableado & Loops
+  createJunctionBox: (input: Omit<JunctionBox, "id" | "project_id">) => ActionResult;
+  createCable: (input: Omit<Cable, "id" | "project_id">) => ActionResult;
+  saveLoopWiring: (
+    instrumentId: string,
+    data: Omit<LoopWiring, "id" | "instrument_id" | "updated_at">
+  ) => ActionResult;
+
+  // Cause & Effect
+  createCeCause: (input: Omit<CeCause, "id" | "project_id" | "row_order">) => ActionResult;
+  createCeEffect: (input: Omit<CeEffect, "id" | "project_id" | "col_order">) => ActionResult;
+  toggleCeIntersection: (causeId: string, effectId: string, action: CeAction | null) => ActionResult;
+
+  // Commissioning Loop Check
+  saveLoopCheck: (
+    instrumentId: string,
+    data: Partial<LoopCheck>,
+    certify?: boolean
+  ) => ActionResult;
+
+  // Members
+  addProjectMember: (input: Pick<ProjectMember, "full_name" | "email" | "role">) => ActionResult;
+  updateMemberRole: (memberId: string, role: ProjectRole) => ActionResult;
+}
+
+const EdmsContext = createContext<EdmsContextValue | null>(null);
+
+const ROLE_USER_NAMES: Record<ProjectRole, string> = {
+  admin: "Ing. Carlos Mendoza",
+  engineer: "Ing. Laura Velásquez",
+  approver: "Ing. Ricardo Duarte (Líder I&C)",
+  commissioning: "Téc. Andrés Rojas (Campo)",
+  viewer: "Auditoría QA/QC Cliente",
+};
+
+export function EdmsProvider({ children }: { children: React.ReactNode }) {
+  const [db, setDb] = useState<EdmsDatabase>(SEED_DATABASE);
+  const [hydrated, setHydrated] = useState(false);
+  const [activeProjectId, setActiveProjectId] = useState<string>(SEED_DATABASE.projects[0].id);
+  const [activePhaseFilter, setActivePhaseFilter] = useState<PhaseFilter>("Todas");
+  const [simulatedRole, setSimulatedRole] = useState<ProjectRole>("engineer");
+  const [isOnline, setIsOnline] = useState<boolean>(true);
+  const [syncStatus, setSyncStatus] = useState<"idle" | "syncing" | "synced" | "error">("idle");
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const dataMode: "local" | "supabase" = isSupabaseModeEnabled() ? "supabase" : "local";
+
+  const [authLoading, setAuthLoading] = useState<boolean>(dataMode === "supabase");
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
+  const [rlsStrictReady, setRlsStrictReady] = useState<boolean>(true);
+
+  const runRemoteSync = useCallback(
+    (task: () => Promise<{ ok: boolean; error?: string }>) => {
+      if (dataMode !== "supabase") return;
+      setSyncStatus("syncing");
+      setSyncError(null);
+      task()
+        .then((res) => {
+          if (res.ok) {
+            setSyncStatus("synced");
+          } else {
+            setSyncStatus("error");
+            setSyncError(res.error || "Error sincronizando con Supabase");
+          }
+        })
+        .catch((err) => {
+          setSyncStatus("error");
+          setSyncError(err instanceof Error ? err.message : "Error de red con Supabase");
+        });
+    },
+    [dataMode]
+  );
+
+  const refreshFromSupabase = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    setSyncStatus("syncing");
+    setSyncError(null);
+    const { data, error } = await fetchEdmsSnapshotFromSupabase();
+    if (error) {
+      setSyncStatus("error");
+      setSyncError(error);
+      return;
+    }
+    if (data && data.projects && data.projects.length > 0) {
+      setDb((prev) => ({ ...prev, ...data }));
+      setActiveProjectId((curr) =>
+        data.projects!.some((p) => p.id === curr) ? curr : data.projects![0].id
+      );
+      setSyncStatus("synced");
+    } else {
+      setSyncStatus("synced");
+    }
+  }, [dataMode]);
+
+  useEffect(() => {
+    setIsOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  // Gestión de sesión real con Supabase Auth
+  useEffect(() => {
+    if (dataMode !== "supabase") {
+      setAuthLoading(false);
+      return;
+    }
+    const client = getSupabaseClient();
+    if (!client) {
+      setAuthLoading(false);
+      return;
+    }
+
+    let mounted = true;
+
+    const handleSessionUser = async (
+      user: { id: string; email?: string; user_metadata?: Record<string, unknown> } | null
+    ) => {
+      if (!mounted) return;
+      if (!user) {
+        setAuthUser(null);
+        setAuthLoading(false);
+        return;
+      }
+      const email = user.email ?? "";
+      const metaName =
+        typeof user.user_metadata?.full_name === "string"
+          ? user.user_metadata.full_name.trim()
+          : "";
+      const fullName = metaName || email.split("@")[0] || "Usuario EPC";
+      setAuthUser({ id: user.id, email, fullName });
+
+      const boot = await sbBootstrapMembership(fullName);
+      if (mounted) {
+        setRlsStrictReady(boot.installed);
+        if (!boot.ok && boot.error) {
+          setSyncError(boot.error);
+        }
+      }
+      await refreshFromSupabase();
+      if (mounted) {
+        setHydrated(true);
+        setAuthLoading(false);
+      }
+    };
+
+    void client.auth.getSession().then(({ data }) => {
+      void handleSessionUser(data.session?.user ?? null);
+    });
+
+    const { data: sub } = client.auth.onAuthStateChange((_event, session) => {
+      void handleSessionUser(session?.user ?? null);
+    });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [dataMode, refreshFromSupabase]);
+
+  // Hidratación en modo local-first
+  useEffect(() => {
+    if (dataMode === "supabase") return;
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as EdmsDatabase;
+        if (parsed?.projects?.length > 0) {
+          setDb(parsed);
+          setActiveProjectId(parsed.projects[0].id);
+        }
+      }
+    } catch {
+      // fallback to seed
+    }
+    setHydrated(true);
+  }, [dataMode]);
+
+  useEffect(() => {
+    if (!hydrated || dataMode === "supabase") return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [db, hydrated, dataMode]);
+
+  const activeProject = useMemo(
+    () => db.projects.find((p) => p.id === activeProjectId) ?? db.projects[0],
+    [db.projects, activeProjectId]
+  );
+
+  // Rol real en Supabase (desde project_members) o rol simulado en modo local
+  const activeRole: ProjectRole = useMemo(() => {
+    if (dataMode !== "supabase") return simulatedRole;
+    if (!authUser) return "viewer";
+    const match = db.project_members.find(
+      (m) =>
+        m.project_id === activeProject.id &&
+        (m.user_id === authUser.id ||
+          (m.email && authUser.email && m.email.toLowerCase() === authUser.email.toLowerCase()))
+    );
+    if (match) return match.role;
+    return rlsStrictReady ? "viewer" : "admin";
+  }, [activeProject.id, authUser, dataMode, db.project_members, rlsStrictReady, simulatedRole]);
+
+  const setActiveRole = useCallback(
+    (role: ProjectRole) => {
+      if (dataMode === "local") {
+        setSimulatedRole(role);
+      }
+    },
+    [dataMode]
+  );
+
+  const activeUserName = useMemo(() => {
+    if (dataMode === "supabase" && authUser) {
+      return authUser.fullName;
+    }
+    return ROLE_USER_NAMES[activeRole];
+  }, [activeRole, authUser, dataMode]);
+
+  const signOut = useCallback(async () => {
+    const client = getSupabaseClient();
+    if (client) {
+      await client.auth.signOut();
+    }
+    setAuthUser(null);
+  }, []);
+
+  const buildAuditLog = useCallback(
+    (
+      entry: Omit<AuditLog, "id" | "changed_by_name" | "changed_by_role" | "created_at">
+    ): AuditLog => ({
+      ...entry,
+      id: generateId(),
+      changed_by_name: activeUserName,
+      changed_by_role: activeRole,
+      created_at: new Date().toISOString(),
+    }),
+    [activeRole, activeUserName]
+  );
+
+  const persistAuditLog = useCallback(
+    (log: AuditLog) => {
+      runRemoteSync(() =>
+        sbInsert("audit_logs", {
+          id: log.id,
+          project_id: log.project_id,
+          table_name: log.table_name,
+          record_id: log.record_id,
+          record_label: log.record_label,
+          action: log.action,
+          changed_by: authUser?.id ?? null,
+          changed_by_name: log.changed_by_name,
+          changed_by_role: log.changed_by_role,
+          old_data: log.old_data,
+          new_data: log.new_data,
+          created_at: log.created_at,
+        })
+      );
+    },
+    [authUser?.id, runRemoteSync]
+  );
+
+  const resetDemoData = useCallback(() => {
+    setDb(SEED_DATABASE);
+    setActiveProjectId(SEED_DATABASE.projects[0].id);
+    setActivePhaseFilter("Todas");
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const createProject: EdmsContextValue["createProject"] = useCallback(
+    (input) => {
+      if (activeRole !== "admin" && activeRole !== "approver") {
+        return { ok: false, message: "Solo Admin o Aprobador pueden crear proyectos EPC." };
+      }
+      if (db.projects.some((p) => p.code.toLowerCase() === input.code.trim().toLowerCase())) {
+        return { ok: false, message: `El código de proyecto ${input.code} ya existe.` };
+      }
+      const now = new Date().toISOString();
+      const proj: Project = {
+        id: generateId(),
+        code: input.code.trim().toUpperCase(),
+        name: input.name.trim(),
+        client: input.client.trim(),
+        active_phase: input.active_phase,
+        created_at: now,
+        updated_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: proj.id,
+        table_name: "projects",
+        record_id: proj.id,
+        record_label: proj.code,
+        action: "INSERT",
+        old_data: null,
+        new_data: proj as unknown as Record<string, unknown>,
+      });
+      setDb((prev) => ({
+        ...prev,
+        projects: [...prev.projects, proj],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      setActiveProjectId(proj.id);
+      runRemoteSync(async () => {
+        const res = await sbInsert("projects", proj as unknown as Record<string, unknown>);
+        if (res.ok) await sbInsert("audit_logs", audit as unknown as Record<string, unknown>);
+        return res;
+      });
+      return { ok: true, message: `Proyecto ${proj.code} creado correctamente.` };
+    },
+    [activeRole, buildAuditLog, db.projects, runRemoteSync]
+  );
+
+  const updateProjectPhase: EdmsContextValue["updateProjectPhase"] = useCallback(
+    (projectId, phase) => {
+      if (activeRole !== "admin" && activeRole !== "approver") {
+        return { ok: false, message: "Solo Admin o Aprobador pueden cambiar la fase activa del proyecto." };
+      }
+      const existing = db.projects.find((p) => p.id === projectId);
+      if (!existing) return { ok: false, message: "Proyecto no encontrado." };
+      const now = new Date().toISOString();
+      const audit = buildAuditLog({
+        project_id: projectId,
+        table_name: "projects",
+        record_id: projectId,
+        record_label: existing.code,
+        action: "UPDATE",
+        old_data: { active_phase: existing.active_phase },
+        new_data: { active_phase: phase },
+      });
+      setDb((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id === projectId ? { ...p, active_phase: phase, updated_at: now } : p
+        ),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbUpdateById("projects", projectId, { active_phase: phase }));
+      persistAuditLog(audit);
+      return { ok: true, message: `Fase activa actualizada a ${phase}.` };
+    },
+    [activeRole, buildAuditLog, db.projects, persistAuditLog, runRemoteSync]
+  );
+
+  const createMdrDocument: EdmsContextValue["createMdrDocument"] = useCallback(
+    (input) => {
+      if (!canCreateEngineering(activeRole)) {
+        return { ok: false, message: `El rol "${activeRole}" no tiene permisos para crear documentos MDR.` };
+      }
+      if (
+        db.mdr_documents.some(
+          (d) => d.project_id === activeProjectId && d.doc_code.toLowerCase() === input.doc_code.trim().toLowerCase()
+        )
+      ) {
+        return { ok: false, message: `Ya existe un entregable con código ${input.doc_code}.` };
+      }
+      const now = new Date().toISOString();
+      const doc: MdrDocument = {
+        ...input,
+        id: generateId(),
+        project_id: activeProjectId,
+        doc_code: input.doc_code.trim().toUpperCase(),
+        created_at: now,
+        updated_at: now,
+      };
+      const revEntry: MdrDocumentRevision = {
+        id: generateId(),
+        document_id: doc.id,
+        revision: doc.revision,
+        status: doc.status,
+        file_name: doc.file_name || `${doc.doc_code}_${doc.revision.replace(/\s+/g, "")}.pdf`,
+        file_url: doc.file_url ?? null,
+        change_summary: "Creación inicial en Registro Maestro de Entregables (MDR).",
+        issued_by_name: activeUserName,
+        created_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "mdr_documents",
+        record_id: doc.id,
+        record_label: doc.doc_code,
+        action: "INSERT",
+        old_data: null,
+        new_data: { doc_code: doc.doc_code, discipline: doc.discipline, phase: doc.phase, revision: doc.revision },
+      });
+      setDb((prev) => ({
+        ...prev,
+        mdr_documents: [doc, ...prev.mdr_documents],
+        mdr_document_revisions: [revEntry, ...prev.mdr_document_revisions],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(async () => {
+        const res = await sbInsert("mdr_documents", doc as unknown as Record<string, unknown>);
+        if (res.ok) {
+          await sbInsert("mdr_document_revisions", revEntry as unknown as Record<string, unknown>);
+          await sbInsert("audit_logs", audit as unknown as Record<string, unknown>);
+        }
+        return res;
+      });
+      return { ok: true, message: `Entregable ${doc.doc_code} registrado en MDR.` };
+    },
+    [activeProjectId, activeRole, activeUserName, buildAuditLog, db.mdr_documents, runRemoteSync]
+  );
+
+  const updateMdrDocument: EdmsContextValue["updateMdrDocument"] = useCallback(
+    (id, patch, changeSummary) => {
+      const existing = db.mdr_documents.find((d) => d.id === id);
+      if (!existing) return { ok: false, message: "Documento no encontrado." };
+      if (!canEditRevision(activeRole, existing.revision)) {
+        return {
+          ok: false,
+          message: `Bloqueo EPC: El rol "${activeRole}" no puede editar documentos en ${existing.revision}.`,
+        };
+      }
+      const now = new Date().toISOString();
+      const updated: MdrDocument = { ...existing, ...patch, updated_at: now };
+      const revEntry: MdrDocumentRevision | null =
+        patch.file_name || changeSummary
+          ? {
+              id: generateId(),
+              document_id: id,
+              revision: updated.revision,
+              status: updated.status,
+              file_name: updated.file_name || `${updated.doc_code}.pdf`,
+              file_url: updated.file_url ?? null,
+              change_summary: changeSummary || "Actualización de metadatos / archivo.",
+              issued_by_name: activeUserName,
+              created_at: now,
+            }
+          : null;
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "mdr_documents",
+        record_id: id,
+        record_label: existing.doc_code,
+        action: "UPDATE",
+        old_data: { title: existing.title, status: existing.status, revision: existing.revision, file_name: existing.file_name },
+        new_data: { title: updated.title, status: updated.status, revision: updated.revision, file_name: updated.file_name },
+      });
+      setDb((prev) => ({
+        ...prev,
+        mdr_documents: prev.mdr_documents.map((d) => (d.id === id ? updated : d)),
+        mdr_document_revisions: revEntry
+          ? [revEntry, ...prev.mdr_document_revisions]
+          : prev.mdr_document_revisions,
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(async () => {
+        const res = await sbUpdateById("mdr_documents", id, patch as Record<string, unknown>);
+        if (res.ok && revEntry) {
+          await sbInsert("mdr_document_revisions", revEntry as unknown as Record<string, unknown>);
+        }
+        return res;
+      });
+      persistAuditLog(audit);
+      return { ok: true, message: `Documento ${existing.doc_code} actualizado.` };
+    },
+    [activeRole, activeUserName, buildAuditLog, db.mdr_documents, persistAuditLog, runRemoteSync]
+  );
+
+  const promoteMdrDocument: EdmsContextValue["promoteMdrDocument"] = useCallback(
+    (id, nextRevision, summary) => {
+      const existing = db.mdr_documents.find((d) => d.id === id);
+      if (!existing) return { ok: false, message: "Documento no encontrado." };
+      if ((nextRevision === "Rev. 0 AFC" || nextRevision === "As-Built") && !canPromoteToAfc(activeRole)) {
+        return {
+          ok: false,
+          message: "Bloqueo RBAC: Solo Líder / Aprobador o Admin pueden promover entregables a Rev. 0 AFC / As-Built.",
+        };
+      }
+      if (nextRevision === "Rev. B IFA" && !canCreateEngineering(activeRole)) {
+        return { ok: false, message: "Sin permisos para emitir a Rev. B IFA." };
+      }
+
+      const now = new Date().toISOString();
+      const nextStatus = getDefaultStatusForRevision(nextRevision);
+      const patch: Partial<MdrDocument> = {
+        revision: nextRevision,
+        status: nextStatus,
+        approved_by_name:
+          nextRevision === "Rev. 0 AFC" || nextRevision === "As-Built"
+            ? activeUserName
+            : existing.approved_by_name,
+        approved_at:
+          nextRevision === "Rev. 0 AFC" || nextRevision === "As-Built" ? now : existing.approved_at,
+      };
+      const updated: MdrDocument = { ...existing, ...patch, updated_at: now };
+      const revEntry: MdrDocumentRevision = {
+        id: generateId(),
+        document_id: id,
+        revision: nextRevision,
+        status: nextStatus,
+        file_name: updated.file_name || `${updated.doc_code}_${nextRevision.replace(/\s+/g, "")}.pdf`,
+        file_url: updated.file_url ?? null,
+        change_summary: summary || `Promoción controlada de ${existing.revision} → ${nextRevision}.`,
+        issued_by_name: activeUserName,
+        created_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "mdr_documents",
+        record_id: id,
+        record_label: existing.doc_code,
+        action: "UPDATE",
+        old_data: { revision: existing.revision, status: existing.status },
+        new_data: { revision: nextRevision, status: nextStatus },
+      });
+
+      setDb((prev) => ({
+        ...prev,
+        mdr_documents: prev.mdr_documents.map((d) => (d.id === id ? updated : d)),
+        mdr_document_revisions: [revEntry, ...prev.mdr_document_revisions],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(async () => {
+        const res = await sbUpdateById("mdr_documents", id, patch as Record<string, unknown>);
+        if (res.ok) {
+          await sbInsert("mdr_document_revisions", revEntry as unknown as Record<string, unknown>);
+        }
+        return res;
+      });
+      persistAuditLog(audit);
+      return { ok: true, message: `${existing.doc_code} promovido a ${nextRevision}.` };
+    },
+    [activeRole, activeUserName, buildAuditLog, db.mdr_documents, persistAuditLog, runRemoteSync]
+  );
+
+  const deleteMdrDocument: EdmsContextValue["deleteMdrDocument"] = useCallback(
+    (id) => {
+      if (!canDeleteRecords(activeRole)) {
+        return { ok: false, message: "Solo Admin o Aprobador pueden eliminar entregables del MDR." };
+      }
+      const existing = db.mdr_documents.find((d) => d.id === id);
+      if (!existing) return { ok: false, message: "Documento no encontrado." };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "mdr_documents",
+        record_id: id,
+        record_label: existing.doc_code,
+        action: "DELETE",
+        old_data: { doc_code: existing.doc_code, title: existing.title },
+        new_data: null,
+      });
+      setDb((prev) => ({
+        ...prev,
+        mdr_documents: prev.mdr_documents.filter((d) => d.id !== id),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbDeleteById("mdr_documents", id));
+      persistAuditLog(audit);
+      return { ok: true, message: `Documento ${existing.doc_code} eliminado.` };
+    },
+    [activeRole, buildAuditLog, db.mdr_documents, persistAuditLog, runRemoteSync]
+  );
+
+  const createInstrument: EdmsContextValue["createInstrument"] = useCallback(
+    (input) => {
+      if (!canCreateEngineering(activeRole)) {
+        return { ok: false, message: `El rol "${activeRole}" no puede crear Tags en el Instrument Index.` };
+      }
+      const cleanTag = input.tag.trim().toUpperCase();
+      if (
+        db.instruments.some(
+          (i) => i.project_id === activeProjectId && i.tag.toLowerCase() === cleanTag.toLowerCase()
+        )
+      ) {
+        return { ok: false, message: `El Tag ${cleanTag} ya existe en este proyecto.` };
+      }
+      const now = new Date().toISOString();
+      const inst: Instrument = {
+        ...input,
+        id: generateId(),
+        project_id: activeProjectId,
+        tag: cleanTag,
+        revision: activeRole === "engineer" ? "Rev. A" : input.revision,
+        created_at: now,
+        updated_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "instruments",
+        record_id: inst.id,
+        record_label: inst.tag,
+        action: "INSERT",
+        old_data: null,
+        new_data: { tag: inst.tag, system: inst.system, calibrated_range: inst.calibrated_range, revision: inst.revision },
+      });
+      setDb((prev) => ({
+        ...prev,
+        instruments: [inst, ...prev.instruments],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbInsert("instruments", inst as unknown as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `Instrumento ${inst.tag} creado en Instrument Index.` };
+    },
+    [activeProjectId, activeRole, buildAuditLog, db.instruments, persistAuditLog, runRemoteSync]
+  );
+
+  const updateInstrument: EdmsContextValue["updateInstrument"] = useCallback(
+    (id, patch) => {
+      const existing = db.instruments.find((i) => i.id === id);
+      if (!existing) return { ok: false, message: "Instrumento no encontrado." };
+      if (!canEditRevision(activeRole, existing.revision)) {
+        return {
+          ok: false,
+          message: `Bloqueo RLS EPC: El Tag ${existing.tag} está en ${existing.revision} y no puede ser editado por el rol "${activeRole}".`,
+        };
+      }
+      const now = new Date().toISOString();
+      const updated: Instrument = { ...existing, ...patch, updated_at: now };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "instruments",
+        record_id: id,
+        record_label: existing.tag,
+        action: "UPDATE",
+        old_data: {
+          service: existing.service,
+          system: existing.system,
+          calibrated_range: existing.calibrated_range,
+          revision: existing.revision,
+        },
+        new_data: {
+          service: updated.service,
+          system: updated.system,
+          calibrated_range: updated.calibrated_range,
+          revision: updated.revision,
+        },
+      });
+      setDb((prev) => ({
+        ...prev,
+        instruments: prev.instruments.map((i) => (i.id === id ? updated : i)),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbUpdateById("instruments", id, patch as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `Tag ${existing.tag} actualizado correctamente.` };
+    },
+    [activeRole, buildAuditLog, db.instruments, persistAuditLog, runRemoteSync]
+  );
+
+  const promoteInstrument: EdmsContextValue["promoteInstrument"] = useCallback(
+    (id, nextRevision) => {
+      const existing = db.instruments.find((i) => i.id === id);
+      if (!existing) return { ok: false, message: "Instrumento no encontrado." };
+      if ((nextRevision === "Rev. 0 AFC" || nextRevision === "As-Built") && !canPromoteToAfc(activeRole)) {
+        return {
+          ok: false,
+          message: "Bloqueo RBAC: Solo Aprobador o Admin pueden promover Tags a Rev. 0 AFC / As-Built.",
+        };
+      }
+      if (nextRevision === "Rev. B IFA" && !canCreateEngineering(activeRole)) {
+        return { ok: false, message: "Sin permisos para promover a Rev. B IFA." };
+      }
+      const now = new Date().toISOString();
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "instruments",
+        record_id: id,
+        record_label: existing.tag,
+        action: "UPDATE",
+        old_data: { revision: existing.revision },
+        new_data: { revision: nextRevision },
+      });
+      setDb((prev) => ({
+        ...prev,
+        instruments: prev.instruments.map((i) =>
+          i.id === id ? { ...i, revision: nextRevision, updated_at: now } : i
+        ),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbUpdateById("instruments", id, { revision: nextRevision }));
+      persistAuditLog(audit);
+      return { ok: true, message: `Tag ${existing.tag} promovido a ${nextRevision}.` };
+    },
+    [activeRole, buildAuditLog, db.instruments, persistAuditLog, runRemoteSync]
+  );
+
+  const deleteInstrument: EdmsContextValue["deleteInstrument"] = useCallback(
+    (id) => {
+      if (!canDeleteRecords(activeRole)) {
+        return { ok: false, message: "Solo Admin o Aprobador pueden eliminar Tags." };
+      }
+      const existing = db.instruments.find((i) => i.id === id);
+      if (!existing) return { ok: false, message: "Instrumento no encontrado." };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "instruments",
+        record_id: id,
+        record_label: existing.tag,
+        action: "DELETE",
+        old_data: { tag: existing.tag, service: existing.service },
+        new_data: null,
+      });
+      setDb((prev) => ({
+        ...prev,
+        instruments: prev.instruments.filter((i) => i.id !== id),
+        instrument_datasheets: prev.instrument_datasheets.filter((d) => d.instrument_id !== id),
+        loop_wirings: prev.loop_wirings.filter((l) => l.instrument_id !== id),
+        loop_checks: prev.loop_checks.filter((lc) => lc.instrument_id !== id),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbDeleteById("instruments", id));
+      persistAuditLog(audit);
+      return { ok: true, message: `Tag ${existing.tag} eliminado.` };
+    },
+    [activeRole, buildAuditLog, db.instruments, persistAuditLog, runRemoteSync]
+  );
+
+  const saveDatasheet: EdmsContextValue["saveDatasheet"] = useCallback(
+    (instrumentId, data) => {
+      const inst = db.instruments.find((i) => i.id === instrumentId);
+      if (!inst) return { ok: false, message: "Instrumento no encontrado." };
+      if (!canEditRevision(activeRole, inst.revision)) {
+        return {
+          ok: false,
+          message: `Bloqueo EPC: No puedes modificar la Datasheet de ${inst.tag} porque está en ${inst.revision}.`,
+        };
+      }
+      const existing = db.instrument_datasheets.find((d) => d.instrument_id === instrumentId);
+      const now = new Date().toISOString();
+      const record: InstrumentDatasheet = {
+        ...data,
+        id: existing?.id ?? generateId(),
+        instrument_id: instrumentId,
+        updated_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: inst.project_id,
+        table_name: "instrument_datasheets",
+        record_id: record.id,
+        record_label: record.doc_number,
+        action: existing ? "UPDATE" : "INSERT",
+        old_data: existing
+          ? {
+              wetted_parts_material: existing.wetted_parts_material,
+              fail_action: existing.fail_action,
+              manufacturer_model: existing.manufacturer_model,
+            }
+          : null,
+        new_data: {
+          wetted_parts_material: record.wetted_parts_material,
+          fail_action: record.fail_action,
+          manufacturer_model: record.manufacturer_model,
+        },
+      });
+      setDb((prev) => ({
+        ...prev,
+        instrument_datasheets: existing
+          ? prev.instrument_datasheets.map((d) => (d.instrument_id === instrumentId ? record : d))
+          : [...prev.instrument_datasheets, record],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() =>
+        sbUpsert(
+          "instrument_datasheets",
+          record as unknown as Record<string, unknown>,
+          "instrument_id"
+        )
+      );
+      persistAuditLog(audit);
+      return { ok: true, message: `Datasheet ISA-20 (${record.doc_number}) guardada.` };
+    },
+    [activeRole, buildAuditLog, db.instrument_datasheets, db.instruments, persistAuditLog, runRemoteSync]
+  );
+
+  const createJunctionBox: EdmsContextValue["createJunctionBox"] = useCallback(
+    (input) => {
+      if (!canCreateEngineering(activeRole)) {
+        return { ok: false, message: "Sin permisos para crear Cajas de Empalme (JB)." };
+      }
+      const jb: JunctionBox = {
+        ...input,
+        id: generateId(),
+        project_id: activeProjectId,
+        jb_tag: input.jb_tag.trim().toUpperCase(),
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "junction_boxes",
+        record_id: jb.id,
+        record_label: jb.jb_tag,
+        action: "INSERT",
+        old_data: null,
+        new_data: { jb_tag: jb.jb_tag, system: jb.system, location: jb.location },
+      });
+      setDb((prev) => ({
+        ...prev,
+        junction_boxes: [...prev.junction_boxes, jb],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbInsert("junction_boxes", jb as unknown as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `Junction Box ${jb.jb_tag} (${jb.system}) creada.` };
+    },
+    [activeProjectId, activeRole, buildAuditLog, persistAuditLog, runRemoteSync]
+  );
+
+  const createCable: EdmsContextValue["createCable"] = useCallback(
+    (input) => {
+      if (!canCreateEngineering(activeRole)) {
+        return { ok: false, message: "Sin permisos para crear Cables." };
+      }
+      const cable: Cable = {
+        ...input,
+        id: generateId(),
+        project_id: activeProjectId,
+        cable_tag: input.cable_tag.trim().toUpperCase(),
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "cables",
+        record_id: cable.id,
+        record_label: cable.cable_tag,
+        action: "INSERT",
+        old_data: null,
+        new_data: { cable_tag: cable.cable_tag, estimated_length_m: cable.estimated_length_m },
+      });
+      setDb((prev) => ({
+        ...prev,
+        cables: [...prev.cables, cable],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbInsert("cables", cable as unknown as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `Cable ${cable.cable_tag} añadido al Cable Schedule.` };
+    },
+    [activeProjectId, activeRole, buildAuditLog, persistAuditLog, runRemoteSync]
+  );
+
+  const saveLoopWiring: EdmsContextValue["saveLoopWiring"] = useCallback(
+    (instrumentId, data) => {
+      const inst = db.instruments.find((i) => i.id === instrumentId);
+      if (!inst) return { ok: false, message: "Instrumento no encontrado." };
+      if (!canEditRevision(activeRole, inst.revision)) {
+        return {
+          ok: false,
+          message: `Bloqueo EPC: El lazo de ${inst.tag} está en ${inst.revision} y no puede ser modificado por "${activeRole}".`,
+        };
+      }
+      if (data.junction_box_id) {
+        const jb = db.junction_boxes.find((j) => j.id === data.junction_box_id);
+        const segCheck = validateBpcsSisSegregation(inst.system, jb?.system);
+        if (!segCheck.valid) {
+          return { ok: false, message: segCheck.message || "Error de segregación BPCS vs SIS." };
+        }
+      }
+
+      const existing = db.loop_wirings.find((w) => w.instrument_id === instrumentId);
+      const now = new Date().toISOString();
+      const record: LoopWiring = {
+        ...data,
+        id: existing?.id ?? generateId(),
+        instrument_id: instrumentId,
+        updated_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: inst.project_id,
+        table_name: "loop_wirings",
+        record_id: record.id,
+        record_label: `LAZO-${inst.tag}`,
+        action: existing ? "UPDATE" : "INSERT",
+        old_data: existing
+          ? { jb_terminals: existing.jb_terminals, io_card_channel: existing.io_card_channel, plc_tag_address: existing.plc_tag_address }
+          : null,
+        new_data: { jb_terminals: record.jb_terminals, io_card_channel: record.io_card_channel, plc_tag_address: record.plc_tag_address },
+      });
+      setDb((prev) => ({
+        ...prev,
+        loop_wirings: existing
+          ? prev.loop_wirings.map((w) => (w.instrument_id === instrumentId ? record : w))
+          : [...prev.loop_wirings, record],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() =>
+        sbUpsert("loop_wirings", record as unknown as Record<string, unknown>, "instrument_id")
+      );
+      persistAuditLog(audit);
+      return { ok: true, message: `Diagrama de Lazo ISA-5.4 guardado para ${inst.tag}.` };
+    },
+    [activeRole, buildAuditLog, db.instruments, db.junction_boxes, db.loop_wirings, persistAuditLog, runRemoteSync]
+  );
+
+  const createCeCause: EdmsContextValue["createCeCause"] = useCallback(
+    (input) => {
+      if (!canEditCauseEffect(activeRole)) {
+        return { ok: false, message: "Sin permisos para editar la Matriz Causa-Efecto." };
+      }
+      const currentCount = db.ce_causes.filter((c) => c.project_id === activeProjectId).length;
+      const cause: CeCause = {
+        ...input,
+        id: generateId(),
+        project_id: activeProjectId,
+        cause_tag: input.cause_tag.trim().toUpperCase(),
+        row_order: currentCount + 1,
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "ce_causes",
+        record_id: cause.id,
+        record_label: cause.cause_tag,
+        action: "INSERT",
+        old_data: null,
+        new_data: { cause_tag: cause.cause_tag, trip_setpoint: cause.trip_setpoint, sil_rating: cause.sil_rating },
+      });
+      setDb((prev) => ({
+        ...prev,
+        ce_causes: [...prev.ce_causes, cause],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbInsert("ce_causes", cause as unknown as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `Causa ${cause.cause_tag} agregada a la Matriz C&E.` };
+    },
+    [activeProjectId, activeRole, buildAuditLog, db.ce_causes, persistAuditLog, runRemoteSync]
+  );
+
+  const createCeEffect: EdmsContextValue["createCeEffect"] = useCallback(
+    (input) => {
+      if (!canEditCauseEffect(activeRole)) {
+        return { ok: false, message: "Sin permisos para editar la Matriz Causa-Efecto." };
+      }
+      const currentCount = db.ce_effects.filter((e) => e.project_id === activeProjectId).length;
+      const effect: CeEffect = {
+        ...input,
+        id: generateId(),
+        project_id: activeProjectId,
+        effect_tag: input.effect_tag.trim().toUpperCase(),
+        col_order: currentCount + 1,
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "ce_effects",
+        record_id: effect.id,
+        record_label: effect.effect_tag,
+        action: "INSERT",
+        old_data: null,
+        new_data: { effect_tag: effect.effect_tag, safe_state: effect.safe_state },
+      });
+      setDb((prev) => ({
+        ...prev,
+        ce_effects: [...prev.ce_effects, effect],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbInsert("ce_effects", effect as unknown as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `Efecto ${effect.effect_tag} agregado a la Matriz C&E.` };
+    },
+    [activeProjectId, activeRole, buildAuditLog, db.ce_effects, persistAuditLog, runRemoteSync]
+  );
+
+  const toggleCeIntersection: EdmsContextValue["toggleCeIntersection"] = useCallback(
+    (causeId, effectId, action) => {
+      if (!canEditCauseEffect(activeRole)) {
+        return { ok: false, message: "Bloqueo RBAC: Tu rol actual no puede modificar intersecciones SIS." };
+      }
+      const cause = db.ce_causes.find((c) => c.id === causeId);
+      const effect = db.ce_effects.find((e) => e.id === effectId);
+      const existing = db.ce_intersections.find(
+        (it) => it.cause_id === causeId && it.effect_id === effectId
+      );
+      const audit = buildAuditLog({
+        project_id: cause?.project_id ?? activeProjectId,
+        table_name: "ce_intersections",
+        record_id: `${causeId}:${effectId}`,
+        record_label: `${cause?.cause_tag ?? "?"} → ${effect?.effect_tag ?? "?"}`,
+        action: action ? (existing ? "UPDATE" : "INSERT") : "DELETE",
+        old_data: existing ? { action: existing.action } : null,
+        new_data: action ? { action } : null,
+      });
+
+      setDb((prev) => {
+        const filtered = prev.ce_intersections.filter(
+          (it) => !(it.cause_id === causeId && it.effect_id === effectId)
+        );
+        const nextList = action ? [...filtered, { cause_id: causeId, effect_id: effectId, action }] : filtered;
+        return {
+          ...prev,
+          ce_intersections: nextList,
+          audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+        };
+      });
+      runRemoteSync(() => sbSetCeIntersection(causeId, effectId, action));
+      persistAuditLog(audit);
+      return { ok: true, message: "Intersección C&E actualizada." };
+    },
+    [activeProjectId, activeRole, buildAuditLog, db.ce_causes, db.ce_effects, db.ce_intersections, persistAuditLog, runRemoteSync]
+  );
+
+  const saveLoopCheck: EdmsContextValue["saveLoopCheck"] = useCallback(
+    (instrumentId, data, certify = false) => {
+      if (!canExecuteLoopCheck(activeRole)) {
+        return {
+          ok: false,
+          message: "Bloqueo RBAC: Solo Técnico de Comisionamiento, Aprobador o Admin pueden ejecutar Loop Checks.",
+        };
+      }
+      const inst = db.instruments.find((i) => i.id === instrumentId);
+      if (!inst) return { ok: false, message: "Instrumento no encontrado." };
+
+      const existing = db.loop_checks.find((lc) => lc.instrument_id === instrumentId);
+      const merged: LoopCheck = {
+        id: existing?.id ?? generateId(),
+        instrument_id: instrumentId,
+        chk_mechanical_mounting: data.chk_mechanical_mounting ?? existing?.chk_mechanical_mounting ?? false,
+        chk_atex_certification: data.chk_atex_certification ?? existing?.chk_atex_certification ?? false,
+        chk_continuity_megger: data.chk_continuity_megger ?? existing?.chk_continuity_megger ?? false,
+        chk_tubing_leak_test: data.chk_tubing_leak_test ?? existing?.chk_tubing_leak_test ?? false,
+        point_0_ma: data.point_0_ma !== undefined ? data.point_0_ma : (existing?.point_0_ma ?? null),
+        point_25_ma: data.point_25_ma !== undefined ? data.point_25_ma : (existing?.point_25_ma ?? null),
+        point_50_ma: data.point_50_ma !== undefined ? data.point_50_ma : (existing?.point_50_ma ?? null),
+        point_75_ma: data.point_75_ma !== undefined ? data.point_75_ma : (existing?.point_75_ma ?? null),
+        point_100_ma: data.point_100_ma !== undefined ? data.point_100_ma : (existing?.point_100_ma ?? null),
+        max_error_pct: null,
+        test_equipment: data.test_equipment ?? existing?.test_equipment ?? "",
+        engineer_name: data.engineer_name ?? existing?.engineer_name ?? activeUserName,
+        signature_url: data.signature_url !== undefined ? data.signature_url : (existing?.signature_url ?? null),
+        is_certified: existing?.is_certified ?? false,
+        certified_at: existing?.certified_at ?? null,
+        updated_at: new Date().toISOString(),
+      };
+
+      const evaluation = evaluateLoopCheck(merged);
+      merged.max_error_pct = evaluation.maxErrorPct;
+
+      if (certify) {
+        if (!evaluation.canCertify) {
+          return {
+            ok: false,
+            message: `No se puede certificar: ${evaluation.blockingReasons[0]}`,
+          };
+        }
+        merged.is_certified = true;
+        merged.certified_at = new Date().toISOString();
+      }
+
+      const audit = buildAuditLog({
+        project_id: inst.project_id,
+        table_name: "loop_checks",
+        record_id: merged.id,
+        record_label: inst.tag,
+        action: existing ? "UPDATE" : "INSERT",
+        old_data: existing
+          ? { is_certified: existing.is_certified, max_error_pct: existing.max_error_pct }
+          : null,
+        new_data: {
+          is_certified: merged.is_certified,
+          max_error_pct: merged.max_error_pct,
+          promoted_as_built: certify,
+        },
+      });
+
+      setDb((prev) => ({
+        ...prev,
+        loop_checks: existing
+          ? prev.loop_checks.map((lc) => (lc.instrument_id === instrumentId ? merged : lc))
+          : [...prev.loop_checks, merged],
+        instruments: certify
+          ? prev.instruments.map((i) =>
+              i.id === instrumentId
+                ? { ...i, revision: "As-Built", phase: "Comisionamiento", updated_at: merged.updated_at }
+                : i
+            )
+          : prev.instruments,
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+
+      runRemoteSync(async () => {
+        if (certify) {
+          const draftPayload = { ...merged, is_certified: false, certified_at: null };
+          const upRes = await sbUpsert(
+            "loop_checks",
+            draftPayload as unknown as Record<string, unknown>,
+            "instrument_id"
+          );
+          if (!upRes.ok) return upRes;
+          const rpcRes = await sbCertifyLoopCheckRpc(instrumentId);
+          if (rpcRes.usedRpc) return rpcRes;
+          // Fallback si 003_strict_auth_rls.sql aún no se ha aplicado
+          const certRes = await sbUpsert(
+            "loop_checks",
+            merged as unknown as Record<string, unknown>,
+            "instrument_id"
+          );
+          if (certRes.ok) {
+            await sbUpdateById("instruments", instrumentId, {
+              revision: "As-Built",
+              phase: "Comisionamiento",
+            });
+          }
+          return certRes;
+        }
+        return sbUpsert(
+          "loop_checks",
+          merged as unknown as Record<string, unknown>,
+          "instrument_id"
+        );
+      });
+      persistAuditLog(audit);
+
+      return {
+        ok: true,
+        message: certify
+          ? `Loop Check de ${inst.tag} CERTIFICADO (Error máx: ${merged.max_error_pct}%) y promovido a As-Built.`
+          : `Borrador de Loop Check guardado para ${inst.tag}.`,
+      };
+    },
+    [activeRole, activeUserName, buildAuditLog, db.instruments, db.loop_checks, persistAuditLog, runRemoteSync]
+  );
+
+  const addProjectMember: EdmsContextValue["addProjectMember"] = useCallback(
+    (input) => {
+      if (activeRole !== "admin") {
+        return { ok: false, message: "Solo el Administrador EPC puede agregar miembros al proyecto." };
+      }
+      const member: ProjectMember = {
+        id: generateId(),
+        project_id: activeProjectId,
+        user_id: generateId(),
+        full_name: input.full_name.trim(),
+        email: input.email.trim().toLowerCase(),
+        role: input.role,
+        created_at: new Date().toISOString(),
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "project_members",
+        record_id: member.id,
+        record_label: member.full_name,
+        action: "INSERT",
+        old_data: null,
+        new_data: { full_name: member.full_name, role: member.role },
+      });
+      setDb((prev) => ({
+        ...prev,
+        project_members: [...prev.project_members, member],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbInsert("project_members", member as unknown as Record<string, unknown>));
+      persistAuditLog(audit);
+      return { ok: true, message: `${member.full_name} agregado como ${member.role}.` };
+    },
+    [activeProjectId, activeRole, buildAuditLog, persistAuditLog, runRemoteSync]
+  );
+
+  const updateMemberRole: EdmsContextValue["updateMemberRole"] = useCallback(
+    (memberId, role) => {
+      if (activeRole !== "admin") {
+        return { ok: false, message: "Solo el Administrador EPC puede cambiar roles RBAC." };
+      }
+      const existing = db.project_members.find((m) => m.id === memberId);
+      if (!existing) return { ok: false, message: "Miembro no encontrado." };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "project_members",
+        record_id: memberId,
+        record_label: existing.full_name,
+        action: "UPDATE",
+        old_data: { role: existing.role },
+        new_data: { role },
+      });
+      setDb((prev) => ({
+        ...prev,
+        project_members: prev.project_members.map((m) => (m.id === memberId ? { ...m, role } : m)),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbUpdateById("project_members", memberId, { role }));
+      persistAuditLog(audit);
+      return { ok: true, message: `Rol de ${existing.full_name} actualizado a ${role}.` };
+    },
+    [activeRole, buildAuditLog, db.project_members, persistAuditLog, runRemoteSync]
+  );
+
+  const value: EdmsContextValue = {
+    db,
+    dataMode,
+    authLoading,
+    authUser,
+    rlsStrictReady,
+    syncStatus,
+    syncError,
+    isOnline,
+    activeProjectId: activeProject.id,
+    activeProject,
+    activePhaseFilter,
+    activeRole,
+    activeUserName,
+    setActiveProjectId,
+    setActivePhaseFilter,
+    setActiveRole,
+    signOut,
+    resetDemoData,
+    refreshFromSupabase,
+    createProject,
+    updateProjectPhase,
+    createMdrDocument,
+    updateMdrDocument,
+    promoteMdrDocument,
+    deleteMdrDocument,
+    createInstrument,
+    updateInstrument,
+    promoteInstrument,
+    deleteInstrument,
+    saveDatasheet,
+    createJunctionBox,
+    createCable,
+    saveLoopWiring,
+    createCeCause,
+    createCeEffect,
+    toggleCeIntersection,
+    saveLoopCheck,
+    addProjectMember,
+    updateMemberRole,
+  };
+
+  return <EdmsContext.Provider value={value}>{children}</EdmsContext.Provider>;
+}
+
+export function useEdms() {
+  const ctx = useContext(EdmsContext);
+  if (!ctx) throw new Error("useEdms debe usarse dentro de EdmsProvider");
+  return ctx;
+}
