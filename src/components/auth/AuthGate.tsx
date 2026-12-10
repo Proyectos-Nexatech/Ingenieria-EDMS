@@ -1,14 +1,14 @@
 "use client";
 
 import React, { useState } from "react";
-import { Activity, Lock, Mail, ShieldCheck, User, UserPlus } from "lucide-react";
+import { Activity, ArrowLeft, KeyRound, Lock, Mail, ShieldCheck, User, UserPlus } from "lucide-react";
 import { Button, Card, CardContent, Input } from "@/components/ui/primitives";
 import { useEdms } from "@/lib/data/store";
 import { getSupabaseClient } from "@/lib/data/supabase-adapter";
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const { dataMode, authLoading, authUser } = useEdms();
-  const [mode, setMode] = useState<"login" | "signup">("login");
+  const [mode, setMode] = useState<"login" | "signup" | "forgot">("login");
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -48,6 +48,32 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     const client = getSupabaseClient();
     if (!client) {
       setError("Cliente de Supabase no inicializado.");
+      return;
+    }
+
+    if (mode === "forgot") {
+      if (!email.trim()) {
+        setError("Ingresa tu correo corporativo para enviarte el enlace de recuperación.");
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const redirectTo =
+          typeof window !== "undefined" ? `${window.location.origin}/reset-password` : undefined;
+        const { error: resetErr } = await client.auth.resetPasswordForEmail(email.trim(), {
+          redirectTo,
+        });
+        if (resetErr) {
+          setError(resetErr.message);
+        } else {
+          setInfo(
+            "Enlace enviado. Revisa tu bandeja de entrada (o spam) y haz clic en el correo para restablecer tu contraseña."
+          );
+          setMode("login");
+        }
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
@@ -106,7 +132,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
             SPI-Core EDMS
           </h1>
           <p className="mt-1 text-xs text-slate-300">
-            Gestión Documental Multi-Disciplina & Ingeniería Data-Centric EPC
+            Gestión Documental Multi-Disciplina &amp; Ingeniería Data-Centric EPC
           </p>
           <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
             <ShieldCheck className="h-3.5 w-3.5" /> Supabase Auth + Row-Level Security (RLS)
@@ -116,37 +142,55 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         {/* Auth Card */}
         <Card className="border-slate-800 bg-white shadow-2xl">
           <CardContent className="space-y-4 p-6">
-            {/* Tabs */}
-            <div className="grid grid-cols-2 rounded-lg bg-slate-100 p-1 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("login");
-                  setError(null);
-                }}
-                className={`rounded-md py-2 transition-colors cursor-pointer ${
-                  mode === "login"
-                    ? "bg-white text-slate-900 shadow-xs"
-                    : "text-slate-500 hover:text-slate-800"
-                }`}
-              >
-                Iniciar Sesión
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("signup");
-                  setError(null);
-                }}
-                className={`rounded-md py-2 transition-colors cursor-pointer ${
-                  mode === "signup"
-                    ? "bg-white text-slate-900 shadow-xs"
-                    : "text-slate-500 hover:text-slate-800"
-                }`}
-              >
-                Crear Cuenta EPC
-              </button>
-            </div>
+            {mode !== "forgot" ? (
+              <div className="grid grid-cols-2 rounded-lg bg-slate-100 p-1 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("login");
+                    setError(null);
+                  }}
+                  className={`rounded-md py-2 transition-colors cursor-pointer ${
+                    mode === "login"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  Iniciar Sesión
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("signup");
+                    setError(null);
+                  }}
+                  className={`rounded-md py-2 transition-colors cursor-pointer ${
+                    mode === "signup"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  Crear Cuenta EPC
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  <KeyRound className="h-4 w-4 text-blue-700" /> Recuperar Contraseña
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("login");
+                    setError(null);
+                    setInfo(null);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" /> Volver
+                </button>
+              </div>
+            )}
 
             {error && (
               <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900">
@@ -197,23 +241,40 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
                 </div>
               </div>
 
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">
-                  Contraseña *
-                </label>
-                <div className="relative">
-                  <Lock className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
-                  <Input
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Mínimo 6 caracteres"
-                    className="pl-9"
-                    autoComplete={mode === "login" ? "current-password" : "new-password"}
-                    required
-                  />
+              {mode !== "forgot" && (
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="block text-xs font-medium text-slate-700">
+                      Contraseña *
+                    </label>
+                    {mode === "login" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode("forgot");
+                          setError(null);
+                          setInfo(null);
+                        }}
+                        className="text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
+                      >
+                        ¿Olvidaste tu contraseña?
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <Lock className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
+                    <Input
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Mínimo 6 caracteres"
+                      className="pl-9"
+                      autoComplete={mode === "login" ? "current-password" : "new-password"}
+                      required
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
 
               <Button
                 type="submit"
@@ -221,7 +282,12 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
                 className="w-full"
                 disabled={submitting}
               >
-                {mode === "login" ? (
+                {mode === "forgot" ? (
+                  <>
+                    <KeyRound className="h-4 w-4" />{" "}
+                    {submitting ? "Enviando enlace..." : "Enviar Enlace de Recuperación"}
+                  </>
+                ) : mode === "login" ? (
                   <>
                     <Lock className="h-4 w-4" />{" "}
                     {submitting ? "Ingresando..." : "Entrar a SPI-Core EDMS"}
@@ -236,12 +302,22 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
             </form>
 
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-600">
-              <strong className="text-slate-800">Acceso seguro por roles:</strong> El primer
-              usuario en registrarse recibe automáticamente el rol{" "}
-              <span className="font-mono font-semibold text-purple-800">admin</span> en los
-              proyectos existentes. Los miembros invitados por correo en{" "}
-              <span className="font-semibold">Auditoría & RBAC</span> heredan su rol asignado al
-              registrarse.
+              {mode === "forgot" ? (
+                <>
+                  Recibirás un correo oficial de Supabase Auth con un enlace seguro hacia{" "}
+                  <span className="font-mono font-semibold">/reset-password</span> para definir tu
+                  nueva contraseña.
+                </>
+              ) : (
+                <>
+                  <strong className="text-slate-800">Acceso seguro por roles:</strong> El primer
+                  usuario en registrarse recibe automáticamente el rol{" "}
+                  <span className="font-mono font-semibold text-purple-800">admin</span> en los
+                  proyectos existentes. Los miembros invitados por correo en{" "}
+                  <span className="font-semibold">Auditoría &amp; RBAC</span> heredan su rol asignado
+                  al registrarse.
+                </>
+              )}
             </div>
           </CardContent>
         </Card>

@@ -99,6 +99,7 @@ interface EdmsContextValue {
   setActiveProjectId: (id: string) => void;
   setActivePhaseFilter: (phase: PhaseFilter) => void;
   setActiveRole: (role: ProjectRole) => void;
+  updateUserProfileName: (fullName: string) => Promise<ActionResult>;
   signOut: () => Promise<void>;
   resetDemoData: () => void;
   refreshFromSupabase: () => Promise<void>;
@@ -474,7 +475,13 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
         );
       });
 
-    const { data: sub } = client.auth.onAuthStateChange((_event, session) => {
+    const { data: sub } = client.auth.onAuthStateChange((event, session) => {
+      if (event === "PASSWORD_RECOVERY" && typeof window !== "undefined") {
+        if (window.location.pathname !== "/reset-password") {
+          window.location.assign("/reset-password");
+          return;
+        }
+      }
       void handleSessionUser(session?.user ?? null);
     });
 
@@ -547,6 +554,41 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     }
     return ROLE_USER_NAMES[activeRole];
   }, [activeRole, authUser, dataMode]);
+
+  const updateUserProfileName = useCallback(
+    async (newName: string): Promise<ActionResult> => {
+      const clean = newName.trim();
+      if (!clean) return { ok: false, message: "El nombre no puede estar vacío." };
+      if (!authUser) return { ok: false, message: "No hay una sesión autenticada activa." };
+
+      const client = getSupabaseClient();
+      if (client) {
+        const { error } = await client.auth.updateUser({
+          data: { full_name: clean },
+        });
+        if (error) {
+          return { ok: false, message: error.message };
+        }
+        // Sincronizar también en project_members para el usuario actual (si tiene permisos)
+        const matchingMembers = db.project_members.filter((m) => m.user_id === authUser.id);
+        for (const m of matchingMembers) {
+          await sbUpdateById("project_members", m.id, { full_name: clean });
+        }
+      }
+
+      const updatedUser = { ...authUser, fullName: clean };
+      setAuthUser(updatedUser);
+      void idbSaveCachedUser(updatedUser);
+      setDb((prev) => ({
+        ...prev,
+        project_members: prev.project_members.map((m) =>
+          m.user_id === authUser.id ? { ...m, full_name: clean } : m
+        ),
+      }));
+      return { ok: true, message: `Perfil actualizado a "${clean}".` };
+    },
+    [authUser, db.project_members]
+  );
 
   const signOut = useCallback(async () => {
     const client = getSupabaseClient();
@@ -1881,6 +1923,7 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     setActiveProjectId,
     setActivePhaseFilter,
     setActiveRole,
+    updateUserProfileName,
     signOut,
     resetDemoData,
     refreshFromSupabase,

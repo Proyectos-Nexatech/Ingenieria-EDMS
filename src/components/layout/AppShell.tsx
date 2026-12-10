@@ -23,11 +23,13 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  UserCog,
   Wifi,
   WifiOff,
   X,
 } from "lucide-react";
 import { AuthGate } from "@/components/auth/AuthGate";
+import { ProfileModal } from "@/components/auth/ProfileModal";
 import { usePwa } from "@/components/pwa/PwaManager";
 import { Badge, Button, Input, Modal, Select } from "@/components/ui/primitives";
 import { type PhaseFilter, useEdms } from "@/lib/data/store";
@@ -81,6 +83,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { canInstall, isInstalled, swRegistered, promptInstall } = usePwa();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [projCode, setProjCode] = useState("");
   const [projName, setProjName] = useState("");
@@ -115,6 +118,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isNavActive = (href: string) =>
     href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
+
+  if (pathname === "/reset-password") {
+    return <>{children}</>;
+  }
 
   return (
     <AuthGate>
@@ -381,16 +388,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="flex items-center gap-2">
               {dataMode === "supabase" && authUser ? (
                 <div className="flex items-center gap-2">
-                  <div className="hidden text-right sm:block">
-                    <div className="text-xs font-semibold text-slate-900">
-                      {authUser.fullName}
+                  <button
+                    type="button"
+                    onClick={() => setProfileOpen(true)}
+                    title="Abrir perfil y cambiar contraseña"
+                    className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-left transition-colors hover:border-blue-300 hover:bg-blue-50/40 cursor-pointer"
+                  >
+                    <UserCog className="h-4 w-4 shrink-0 text-blue-700" />
+                    <div className="hidden sm:block">
+                      <div className="text-xs font-semibold leading-tight text-slate-900">
+                        {authUser.fullName}
+                      </div>
+                      <div className="text-[10px] leading-tight text-slate-500">
+                        {authUser.email}
+                      </div>
                     </div>
-                    <div className="text-[10px] text-slate-500">{authUser.email}</div>
-                  </div>
-                  <Badge className={roleMeta.badgeClass}>
-                    <ShieldCheck className="mr-1 h-3 w-3" />
-                    {roleMeta.shortLabel}
-                  </Badge>
+                    <Badge className={roleMeta.badgeClass}>
+                      <ShieldCheck className="mr-1 h-3 w-3" />
+                      {roleMeta.shortLabel}
+                    </Badge>
+                  </button>
                   <button
                     type="button"
                     onClick={() => void signOut()}
@@ -576,6 +593,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </form>
       </Modal>
+
+      <ProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
     </div>
     </AuthGate>
   );
