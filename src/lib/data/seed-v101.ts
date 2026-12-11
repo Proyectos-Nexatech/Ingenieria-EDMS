@@ -416,6 +416,28 @@ export const SEED_DATABASE: EdmsDatabase = {
       updated_at: "2026-07-13T09:20:00Z",
     },
   ],
+  periodic_reports: [
+    {
+      id: "f1000001-0000-4000-8000-000000000001",
+      project_id: P1,
+      report_code: "INF-PRJ-RUB-V101-MEN-01",
+      periodicity: "Mensual",
+      period_start: "2026-07-01",
+      period_end: "2026-07-31",
+      phase_scope: "Todas",
+      discipline_scope: "Todas",
+      weighted_progress_pct: 68,
+      total_docs: 12,
+      afc_asbuilt_docs: 6,
+      changes_count: 4,
+      executive_notes:
+        "Cierre de ingeniería básica y emisión a Rev. B IFA del Instrument Index e Isométricos AFC.",
+      generated_by_name: "Ing. Ricardo Duarte (Líder I&C)",
+      generated_by_role: "approver",
+      snapshot_data: null,
+      created_at: "2026-07-31T18:00:00Z",
+    },
+  ],
   instruments: [
     {
       id: "inst-01",

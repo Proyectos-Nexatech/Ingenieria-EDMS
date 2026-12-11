@@ -172,6 +172,102 @@ export function exportCrsToExcel(
   XLSX.writeFile(wb, `${projectCode}_CRS_${doc.doc_code}.xlsx`);
 }
 
+export interface PeriodicReportTraceRow {
+  fecha: string;
+  origen: string;
+  accion: string;
+  documento: string;
+  usuario: string;
+  rol: string;
+  detalle: string;
+}
+
+export interface PeriodicReportDocRow {
+  codigo: string;
+  titulo: string;
+  disciplina: string;
+  fase: string;
+  revision: string;
+  estado: string;
+  avance_pct: number;
+  peso_pct: number;
+  responsable: string;
+  fecha_planificada: string;
+  crs_abiertos: number;
+  cambios_periodo: number;
+  actualizado_en: string;
+}
+
+export function exportPeriodicReportToExcel(params: {
+  reportCode: string;
+  projectCode: string;
+  projectName: string;
+  periodicity: string;
+  periodStart: string;
+  periodEnd: string;
+  weightedProgressPct: number;
+  afcAsBuiltCount: number;
+  totalDocs: number;
+  executiveNotes: string;
+  generatedBy: string;
+  docRows: PeriodicReportDocRow[];
+  traceRows: PeriodicReportTraceRow[];
+}) {
+  const wb = XLSX.utils.book_new();
+
+  const summaryRows = [
+    { Campo: "Código Informe", Valor: params.reportCode },
+    { Campo: "Proyecto EPC", Valor: `${params.projectCode} — ${params.projectName}` },
+    { Campo: "Periodicidad", Valor: params.periodicity },
+    { Campo: "Período Evaluado", Valor: `${params.periodStart} a ${params.periodEnd}` },
+    { Campo: "Avance Ponderado Global (%)", Valor: `${params.weightedProgressPct}%` },
+    {
+      Campo: "Entregables Terminados (AFC / As-Built)",
+      Valor: `${params.afcAsBuiltCount} de ${params.totalDocs}`,
+    },
+    { Campo: "Eventos de Trazabilidad en Período", Valor: params.traceRows.length },
+    { Campo: "Emitido Por", Valor: params.generatedBy },
+    { Campo: "Notas Ejecutivas", Valor: params.executiveNotes || "—" },
+  ];
+
+  const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+  XLSX.utils.book_append_sheet(wb, wsSummary, "1_Resumen_Ejecutivo");
+
+  const wsDocs = XLSX.utils.json_to_sheet(
+    params.docRows.map((d) => ({
+      "Código Documento": d.codigo,
+      Título: d.titulo,
+      Disciplina: d.disciplina,
+      "Fase EPC": d.fase,
+      Revisión: d.revision,
+      Estado: d.estado,
+      "Terminación (%)": d.avance_pct,
+      "Peso (%)": d.peso_pct,
+      Responsable: d.responsable,
+      "Fecha Planificada": d.fecha_planificada,
+      "CRS Abiertos": d.crs_abiertos,
+      "Cambios en Período": d.cambios_periodo,
+      "Última Actualización": d.actualizado_en,
+    }))
+  );
+  XLSX.utils.book_append_sheet(wb, wsDocs, "2_Estado_Documentos");
+
+  const wsTrace = XLSX.utils.json_to_sheet(
+    params.traceRows.map((t) => ({
+      "Fecha / Hora (UTC)": t.fecha,
+      Origen: t.origen,
+      Acción: t.accion,
+      "Documento / Registro": t.documento,
+      "Realizado Por": t.usuario,
+      Rol: t.rol,
+      "Detalle del Cambio (Antes -> Después)": t.detalle,
+    }))
+  );
+  XLSX.utils.book_append_sheet(wb, wsTrace, "3_Trazabilidad_Cambios");
+
+  XLSX.writeFile(wb, `${params.reportCode}.xlsx`);
+}
+
 export function downloadSvgElement(svgElement: SVGSVGElement | null, filename: string) {
   if (!svgElement) return;
   const serializer = new XMLSerializer();

@@ -57,9 +57,11 @@ import type {
   MdrComment,
   MdrDocument,
   MdrDocumentRevision,
+  PeriodicReport,
   Project,
   ProjectMember,
   ProjectRole,
+  ReportPeriodicity,
 } from "@/lib/types/edms";
 import { generateId } from "@/lib/utils";
 
@@ -156,6 +158,23 @@ interface EdmsContextValue {
   // Members
   addProjectMember: (input: Pick<ProjectMember, "full_name" | "email" | "role">) => ActionResult;
   updateMemberRole: (memberId: string, role: ProjectRole) => ActionResult;
+
+  // Periodic Reports
+  savePeriodicReport: (input: {
+    report_code: string;
+    periodicity: ReportPeriodicity;
+    period_start: string;
+    period_end: string;
+    phase_scope: string;
+    discipline_scope: string;
+    weighted_progress_pct: number;
+    total_docs: number;
+    afc_asbuilt_docs: number;
+    changes_count: number;
+    executive_notes: string;
+    snapshot_data?: Record<string, unknown> | null;
+  }) => ActionResult;
+  deletePeriodicReport: (id: string) => ActionResult;
 }
 
 const EdmsContext = createContext<EdmsContextValue | null>(null);
@@ -1902,6 +1921,81 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     [activeRole, buildAuditLog, db.project_members, persistAuditLog, runRemoteSync]
   );
 
+  const savePeriodicReport: EdmsContextValue["savePeriodicReport"] = useCallback(
+    (input) => {
+      if (activeRole === "viewer") {
+        return { ok: false, message: "El rol Lector no puede guardar cortes históricos de informes." };
+      }
+      const now = new Date().toISOString();
+      const report: PeriodicReport = {
+        ...input,
+        id: generateId(),
+        project_id: activeProjectId,
+        report_code: input.report_code.trim().toUpperCase(),
+        generated_by_name: activeUserName,
+        generated_by_role: activeRole,
+        snapshot_data: input.snapshot_data ?? null,
+        created_at: now,
+      };
+      const audit = buildAuditLog({
+        project_id: activeProjectId,
+        table_name: "periodic_reports",
+        record_id: report.id,
+        record_label: report.report_code,
+        action: "INSERT",
+        old_data: null,
+        new_data: {
+          periodicity: report.periodicity,
+          period: `${report.period_start} a ${report.period_end}`,
+          weighted_progress_pct: report.weighted_progress_pct,
+          changes_count: report.changes_count,
+        },
+      });
+      setDb((prev) => ({
+        ...prev,
+        periodic_reports: [report, ...(prev.periodic_reports ?? [])],
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() =>
+        sbInsert("periodic_reports", report as unknown as Record<string, unknown>)
+      );
+      persistAuditLog(audit);
+      return {
+        ok: true,
+        message: `Corte ${report.report_code} (${report.periodicity}) guardado en el histórico.`,
+      };
+    },
+    [activeProjectId, activeRole, activeUserName, buildAuditLog, persistAuditLog, runRemoteSync]
+  );
+
+  const deletePeriodicReport: EdmsContextValue["deletePeriodicReport"] = useCallback(
+    (id) => {
+      if (!canDeleteRecords(activeRole)) {
+        return { ok: false, message: "Solo Admin o Aprobador pueden eliminar cortes históricos." };
+      }
+      const existing = (db.periodic_reports ?? []).find((r) => r.id === id);
+      if (!existing) return { ok: false, message: "Informe no encontrado." };
+      const audit = buildAuditLog({
+        project_id: existing.project_id,
+        table_name: "periodic_reports",
+        record_id: id,
+        record_label: existing.report_code,
+        action: "DELETE",
+        old_data: { report_code: existing.report_code, periodicity: existing.periodicity },
+        new_data: null,
+      });
+      setDb((prev) => ({
+        ...prev,
+        periodic_reports: (prev.periodic_reports ?? []).filter((r) => r.id !== id),
+        audit_logs: [audit, ...prev.audit_logs].slice(0, 300),
+      }));
+      runRemoteSync(() => sbDeleteById("periodic_reports", id));
+      persistAuditLog(audit);
+      return { ok: true, message: `Informe ${existing.report_code} eliminado del histórico.` };
+    },
+    [activeRole, buildAuditLog, db.periodic_reports, persistAuditLog, runRemoteSync]
+  );
+
   const value: EdmsContextValue = {
     db,
     dataMode,
@@ -1952,6 +2046,8 @@ export function EdmsProvider({ children }: { children: React.ReactNode }) {
     saveLoopCheck,
     addProjectMember,
     updateMemberRole,
+    savePeriodicReport,
+    deletePeriodicReport,
   };
 
   return <EdmsContext.Provider value={value}>{children}</EdmsContext.Provider>;

@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   AlertTriangle,
   ArrowRight,
+  BarChart3,
   CheckCircle2,
   ClipboardCheck,
   Cpu,
@@ -213,6 +214,12 @@ export default function DashboardPage() {
             className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <FileSpreadsheet className="h-4 w-4 text-blue-700" /> Abrir MDR
+          </Link>
+          <Link
+            href="/reports"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <BarChart3 className="h-4 w-4 text-indigo-700" /> Informes Periódicos
           </Link>
           <Link
             href="/dossier"

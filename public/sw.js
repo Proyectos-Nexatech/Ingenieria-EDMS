@@ -1,5 +1,5 @@
 // SPI-Core EDMS Service Worker (Offline Field Support)
-const CACHE_NAME = "spi-core-edms-shell-v2";
+const CACHE_NAME = "spi-core-edms-shell-v3";
 const PRECACHE_URLS = [
   "/",
   "/mdr",
@@ -7,6 +7,7 @@ const PRECACHE_URLS = [
   "/loops",
   "/cause-effect",
   "/commissioning",
+  "/reports",
   "/dossier",
   "/audit",
   "/manifest.webmanifest",

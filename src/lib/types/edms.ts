@@ -20,9 +20,16 @@ export type DocStatus =
   | "As-Built";
 export type CrsSeverity = "Crítico" | "Mayor" | "Menor" | "Informativo";
 export type CrsStatus = "Abierto" | "Respondido" | "Cerrado" | "Rechazado";
+export type ReportPeriodicity = "Semanal" | "Quincenal" | "Mensual" | "Personalizado";
 
 export const CRS_SEVERITIES: CrsSeverity[] = ["Crítico", "Mayor", "Menor", "Informativo"];
 export const CRS_STATUSES: CrsStatus[] = ["Abierto", "Respondido", "Cerrado", "Rechazado"];
+export const REPORT_PERIODICITIES: ReportPeriodicity[] = [
+  "Semanal",
+  "Quincenal",
+  "Mensual",
+  "Personalizado",
+];
 
 export const EPC_PHASES: EpcPhase[] = ["Conceptual", "Básica", "Detalle", "Comisionamiento"];
 export const DOC_REVISIONS: DocRevision[] = ["Rev. A", "Rev. B IFA", "Rev. 0 AFC", "As-Built"];
@@ -262,12 +269,33 @@ export interface MdrComment {
   updated_at: string;
 }
 
+export interface PeriodicReport {
+  id: string;
+  project_id: string;
+  report_code: string;
+  periodicity: ReportPeriodicity;
+  period_start: string;
+  period_end: string;
+  phase_scope: string;
+  discipline_scope: string;
+  weighted_progress_pct: number;
+  total_docs: number;
+  afc_asbuilt_docs: number;
+  changes_count: number;
+  executive_notes: string;
+  generated_by_name: string;
+  generated_by_role: ProjectRole;
+  snapshot_data?: Record<string, unknown> | null;
+  created_at: string;
+}
+
 export interface EdmsDatabase {
   projects: Project[];
   project_members: ProjectMember[];
   mdr_documents: MdrDocument[];
   mdr_document_revisions: MdrDocumentRevision[];
   mdr_comments: MdrComment[];
+  periodic_reports: PeriodicReport[];
   instruments: Instrument[];
   instrument_datasheets: InstrumentDatasheet[];
   junction_boxes: JunctionBox[];
